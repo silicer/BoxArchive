@@ -1,0 +1,104 @@
+name: Build
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Vet
+        run: go vet ./...
+
+      - name: Test
+        run: go test -v -count=1 -race -ldflags="-w" ./...
+
+  build:
+    needs: test
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - goos: windows
+            goarch: amd64
+            bin: box-archive.exe
+            archive: zip
+          - goos: windows
+            goarch: arm64
+            bin: box-archive.exe
+            archive: zip
+          - goos: linux
+            goarch: amd64
+            bin: box-archive
+            archive: tar.gz
+          - goos: linux
+            goarch: arm64
+            bin: box-archive
+            archive: tar.gz
+          - goos: darwin
+            goarch: amd64
+            bin: box-archive
+            archive: tar.gz
+          - goos: darwin
+            goarch: arm64
+            bin: box-archive
+            archive: tar.gz
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Generate Windows resource object
+        if: matrix.goos == 'windows'
+        run: go run ./cmd/genassets -syso-only -arch "${{ matrix.goarch }}" -version "0.1.0-ci"
+
+      - name: Build binary
+        env:
+          CGO_ENABLED: "0"
+          GOOS: ${{ matrix.goos }}
+          GOARCH: ${{ matrix.goarch }}
+        run: |
+          mkdir -p dist/stage
+          EXTRA_LDFLAGS=""
+          if [ "${{ matrix.goos }}" = "windows" ]; then
+            EXTRA_LDFLAGS="-H=windowsgui"
+          fi
+          go build -trimpath -ldflags="-s -w ${EXTRA_LDFLAGS}" -o "dist/stage/${{ matrix.bin }}" .
+          cp README.md assets/THIRD_PARTY_NOTICES.md dist/stage/
+
+      - name: Package artifact
+        run: |
+          NAME="BoxArchive-${{ matrix.goos }}-${{ matrix.goarch }}"
+          if [ "${{ matrix.archive }}" = "zip" ]; then
+            (cd dist/stage && zip -9 "../${NAME}.zip" "${{ matrix.bin }}" README.md THIRD_PARTY_NOTICES.md)
+          else
+            tar -czf "dist/${NAME}.tar.gz" -C dist/stage "${{ matrix.bin }}" README.md THIRD_PARTY_NOTICES.md
+          fi
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: BoxArchive-${{ matrix.goos }}-${{ matrix.goarch }}
+          path: dist/BoxArchive-${{ matrix.goos }}-${{ matrix.goarch }}.${{ matrix.archive }}
+          retention-days: 7

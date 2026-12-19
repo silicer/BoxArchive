@@ -1,0 +1,97 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Vet
+        run: go vet ./...
+
+      - name: Test
+        run: go test -v -count=1 -race -ldflags="-w" ./...
+
+  release:
+    needs: test
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Build and package all platforms
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME}"
+          VERSION="${TAG#v}"
+          mkdir -p dist
+
+          TARGETS=(
+            "windows amd64 box-archive.exe zip"
+            "windows arm64 box-archive.exe zip"
+            "linux amd64 box-archive tar.gz"
+            "linux arm64 box-archive tar.gz"
+            "darwin amd64 box-archive tar.gz"
+            "darwin arm64 box-archive tar.gz"
+          )
+
+          for entry in "${TARGETS[@]}"; do
+            read -r goos goarch bin archive <<<"$entry"
+            stage="dist/stage"
+            rm -rf "$stage"
+            mkdir -p "$stage"
+
+            extra_ldflags=""
+            if [ "$goos" = "windows" ]; then
+              go run ./cmd/genassets -syso-only -arch "$goarch" -version "$VERSION"
+              extra_ldflags="-H=windowsgui"
+            fi
+
+            CGO_ENABLED=0 GOOS="$goos" GOARCH="$goarch" \
+              go build -trimpath -ldflags="-s -w -X main.appVersion=${VERSION} ${extra_ldflags}" \
+              -o "${stage}/${bin}" .
+
+            cp README.md assets/THIRD_PARTY_NOTICES.md "$stage/"
+            pkg="BoxArchive-${TAG}-${goos}-${goarch}"
+            if [ "$archive" = "zip" ]; then
+              (cd "$stage" && zip -9 "../${pkg}.zip" "$bin" README.md THIRD_PARTY_NOTICES.md)
+            else
+              tar -czf "dist/${pkg}.tar.gz" -C "$stage" "$bin" README.md THIRD_PARTY_NOTICES.md
+            fi
+          done
+
+          rm -rf dist/stage
+          (cd dist && sha256sum BoxArchive-* > checksums.txt)
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME}"
+          ARGS=(--title "BoxArchive ${TAG}" --generate-notes)
+          if [[ "$TAG" == *-* ]]; then
+            ARGS+=(--prerelease)
+          fi
+          gh release create "$TAG" dist/BoxArchive-* dist/checksums.txt "${ARGS[@]}"

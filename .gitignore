@@ -1,0 +1,24 @@
+# Agent skills (do not commit)
+.agents/
+
+# Build artifacts & outputs
+dist/
+build/
+/box-archive
+/box-archive.exe
+*.exe
+*.test
+*.out
+
+# Portable runtime data (state, profiles, cores, workdir)
+data/
+
+# CI-generated Windows resources for non-default arches (keep rsrc_windows_amd64.syso tracked)
+rsrc_windows_arm64.syso
+rsrc_windows_386.syso
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

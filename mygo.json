@@ -1,0 +1,7 @@
+{
+  "name": "BoxArchive",
+  "slug": "box-archive",
+  "identifier": "io.boxarchive.app",
+  "version": "0.1.0",
+  "icon": "assets/app-icon.png"
+}
