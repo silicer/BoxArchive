@@ -10,17 +10,23 @@
 
 ## 界面预览
 
+### 代理管理（国旗 Emoji + 离线预览）
+![代理管理界面预览](docs/preview-proxies.png)
+
 ### 订阅管理
 ![订阅管理界面预览](docs/preview-subscriptions.png)
 
 ### 内核管理（设置 → 内核与路径）
 ![内核管理界面预览](docs/preview-kernel.png)
 
-### 运行日志
+### 运行日志（ANSI 彩色等宽 + 国旗 Emoji）
 ![运行日志界面预览](docs/preview-logs.png)
 
 ## 功能范围
 
+- **代理组管理与延迟测试**：
+  - 优先使用 `sing-box >= 1.14` 原生 gRPC-Web API（`services[type="api"]`），旧版本自动回退 `experimental.clash_api`；若订阅未配置控制端口，仅在 `data/work/runtime-<subID>.json` 临时注入本地回环端口与随机密钥，绝不改动原始订阅文件。
+  - 支持 `selector` / `urltest` 代理组切换、单节点测速、整组测速、搜索过滤、默认/延迟升序排序及内核停止时的只读离线预览。
 - **多订阅管理**：
   - 订阅链接返回完整 `sing-box` JSON 配置，支持多个订阅并随时切换当前启用项。
   - 每个订阅独立配置自动更新开关与更新间隔（小时），启动后自动补拉过期订阅。
@@ -29,12 +35,16 @@
   - 保存表单参数校验 + JSON 校验 + `sing-box check` 校验；校验失败时保留旧配置并展示详细错误信息。
   - SHA-256 比对内容无变化时跳过重载；仅当当前启用订阅发生变化时备份旧配置并原子替换后重启重载。
   - 若新配置启动失败，自动回滚至上一可用备份配置并重新拉起内核。
-- **系统托盘与系统代理**：
+- **ANSI 彩色日志与国旗 Emoji 字体**：
+  - 默认使用等宽字体展示日志，解析 `sing-box` ANSI 颜色代码（SGR 16/256/TrueColor）并自动调整浅色背景对比度、折叠重复前置时间戳；复制到剪贴板时保持纯文本。
+  - Windows / Linux 构建期自动下载并软内嵌 `Twemoji Mozilla`（`v0.7.0`，COLR v0/CPAL v0），全局及等宽字体栈将其置于系统 Emoji 回退之前，补齐国旗与彩色 Emoji 显示（macOS 保持原生 `Apple Color Emoji`）。
+- **系统托盘、系统代理与自动恢复**：
   - 关闭主窗口最小化到托盘；Linux 下通过托盘菜单操作，macOS/Windows 支持左键切换窗口、右键打开菜单。
   - 右键托盘菜单支持启停、重载、切换订阅、立即更新当前/全部订阅、**系统代理开关**、开机自启与退出。
   - 系统代理自动从启用配置 `inbounds` 解析端口（优先级 `mixed` > `http` > `socks`），也支持在设置中手动覆盖；停止内核、意外崩溃或退出应用时自动关闭系统代理。
+  - 记录退出前的内核运行与系统代理状态；下次启动时仅在退出前处于运行状态的情况下自动恢复启动（优先上次订阅，不可用时回退首个校验通过的本地订阅），并按需恢复系统代理。
 - **开机自动启动与单实例防多开**：
-  - 通过 `mygo.App.SetOpenAtLogin` 管理登录自启；自启时静默隐藏至托盘并自动拉起 `sing-box`。
+  - 通过 `mygo.App.SetOpenAtLogin` 管理登录自启；自启时静默隐藏至托盘。
 - **sing-box 内核管理**（位于「设置 → 内核与路径」）：
   - 手动查询并下载 `SagerNet/sing-box` GitHub Releases（支持稳定版与可选预发布版、自动匹配平台标准包、可选 GitHub 镜像前缀与代理策略、官方 SHA256 校验与解压自检）。
   - 支持在线下载版本（便携存储于 `data/cores/<tag>/`）与本地导入外部内核引用（不复制原文件，移除条目时不删除原文件）多版本共存切换。
@@ -53,6 +63,8 @@
 ## 构建与测试
 
 ```bash
+# （可选，Windows / Linux 推荐）下载并校验 Twemoji Mozilla 国旗/Emoji 字体
+go run ./cmd/genassets -fonts-only
 go vet ./...
 go test -v -count=1 -race -ldflags="-w" ./...
 CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o dist/box-archive .
