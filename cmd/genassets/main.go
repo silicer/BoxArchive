@@ -52,7 +52,7 @@ func run() error {
 	fontsOnly := flag.Bool("fonts-only", false, "download and verify assets/fonts/TwemojiMozilla.ttf")
 	mirrorFlag := flag.String("mirror", "", "optional GitHub mirror URL prefix for font downloads")
 	archFlag := flag.String("arch", "amd64", "target Windows architecture (amd64, arm64, 386)")
-	versionFlag := flag.String("version", "0.1.0", "Windows version resource string")
+	versionFlag := flag.String("version", "0.2.0", "Windows version resource string")
 	flag.Parse()
 
 	if *fontsOnly {
@@ -758,7 +758,7 @@ var windowsIconSizes = []int{16, 24, 32, 48, 64, 128, 256}
 
 func buildWindowsSyso(goarch, version string, iconPNG []byte) ([]byte, error) {
 	if strings.TrimSpace(version) == "" {
-		version = "0.1.0"
+		version = "0.2.0"
 	}
 	arch, ok := map[string]struct{ machine, relocation uint16 }{
 		"amd64": {0x8664, 0x0003}, // IMAGE_REL_AMD64_ADDR32NB

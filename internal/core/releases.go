@@ -31,7 +31,7 @@ const (
 	maxArchiveBytes       = 256 << 20 // 256 MiB
 	maxExtractedBinBytes  = 256 << 20 // 256 MiB
 	maxChecksumBytes      = 1 << 20   // 1 MiB
-	releaseUserAgent      = "BoxArchive/0.1.0"
+	releaseUserAgent      = "BoxArchive/0.2.0"
 )
 
 // ReleaseAsset describes a single GitHub Release downloadable asset.
