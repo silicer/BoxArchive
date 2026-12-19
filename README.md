@@ -1,6 +1,23 @@
-# BoxArchive
+<p align="center">
+  <img src="assets/app-icon.png" alt="BoxArchive Icon" width="112" />
+</p>
 
-基于 [`github.com/egoist/mygo`](https://github.com/egoist/mygo) 纯 Go 原生 GPU UI 构建的精简 `sing-box` 客户端，界面遵循 `ba-frontend-style` 轻量级原生风格规范。
+<h1 align="center">BoxArchive</h1>
+
+<p align="center">
+  基于 <a href="https://github.com/egoist/mygo"><code>github.com/egoist/mygo</code></a> 纯 Go 原生 GPU UI 构建的精简 <code>sing-box</code> 客户端，界面遵循 <code>ba-frontend-style</code> 轻量级原生风格规范。
+</p>
+
+## 界面预览
+
+### 订阅管理
+![订阅管理界面预览](docs/preview-subscriptions.png)
+
+### 内核管理（设置 → 内核与路径）
+![内核管理界面预览](docs/preview-kernel.png)
+
+### 运行日志
+![运行日志界面预览](docs/preview-logs.png)
 
 ## 功能范围
 
