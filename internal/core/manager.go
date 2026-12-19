@@ -320,6 +320,22 @@ func (m *Manager) AppendAppLog(level, message string) {
 	})
 }
 
+// AppendRawCoreLog parses an ANSI-colored sing-box log line and appends it to
+// the ring buffer with source "sing-box" and styled spans.
+func (m *Manager) AppendRawCoreLog(rawLine string) {
+	plain, spans := ParseANSILine(rawLine, true, maxLogLineBytes)
+	if plain == "" {
+		return
+	}
+	m.appendLog(LogEntry{
+		Time:    time.Now(),
+		Source:  "sing-box",
+		Level:   inferLogLevel(plain, "info"),
+		Message: plain,
+		Spans:   spans,
+	})
+}
+
 func (m *Manager) appendLog(entry LogEntry) {
 	if len(entry.Spans) == 0 {
 		entry.Message = truncateLogLine(entry.Message, maxLogLineBytes)

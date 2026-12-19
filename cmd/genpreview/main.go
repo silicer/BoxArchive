@@ -80,7 +80,43 @@ func run(outDir string, scale float32) error {
 	}); err != nil {
 		return fmt.Errorf("mutate sub1: %w", err)
 	}
-	demoProfile := `{"inbounds":[{"type":"mixed","listen":"127.0.0.1","listen_port":7890}]}`
+	demoProfile := `{
+  "inbounds": [{"type": "mixed", "listen": "127.0.0.1", "listen_port": 7890}],
+  "outbounds": [
+    {
+      "tag": "Proxy",
+      "type": "selector",
+      "default": "🇯🇵 日本 01 · Tokyo",
+      "outbounds": [
+        "⚡ 自动测速",
+        "🇯🇵 日本 01 · Tokyo",
+        "🇭🇰 香港 01 · HKG",
+        "🇸🇬 新加坡 01 · SGP",
+        "🇺🇸 美国 01 · LAX",
+        "🇹🇼 台湾 01 · TPE",
+        "🇬🇧 英国 01 · LON",
+        "Direct"
+      ]
+    },
+    {
+      "tag": "⚡ 自动测速",
+      "type": "urltest",
+      "outbounds": [
+        "🇯🇵 日本 01 · Tokyo",
+        "🇭🇰 香港 01 · HKG",
+        "🇸🇬 新加坡 01 · SGP",
+        "🇺🇸 美国 01 · LAX"
+      ]
+    },
+    {"tag": "🇯🇵 日本 01 · Tokyo", "type": "vless"},
+    {"tag": "🇭🇰 香港 01 · HKG", "type": "trojan"},
+    {"tag": "🇸🇬 新加坡 01 · SGP", "type": "hysteria2"},
+    {"tag": "🇺🇸 美国 01 · LAX", "type": "vless"},
+    {"tag": "🇹🇼 台湾 01 · TPE", "type": "shadowsocks"},
+    {"tag": "🇬🇧 英国 01 · LON", "type": "trojan"},
+    {"tag": "Direct", "type": "direct"}
+  ]
+}`
 	if err := os.WriteFile(paths.ProfilePath(sub1.ID), []byte(demoProfile), 0o600); err != nil {
 		return fmt.Errorf("write demo profile: %w", err)
 	}
@@ -133,7 +169,9 @@ func run(outDir string, scale float32) error {
 	coreMgr.AppendAppLog("info", "sing-box 内核 v1.11.4 校验通过")
 	coreMgr.AppendAppLog("info", "订阅「Schale 主力订阅」sing-box check 校验通过（入站 mixed 127.0.0.1:7890）")
 	coreMgr.AppendAppLog("info", "已启用定时更新调度器（自动检查过期订阅）")
-	coreMgr.AppendAppLog("info", "开机自启已就绪，关闭窗口将最小化至系统托盘并释放界面资源")
+	coreMgr.AppendRawCoreLog("+0800 2026-12-19 20:16:24 \x1b[36mINFO\x1b[0m [\x1b[38;5;225m4203691985\x1b[0m 271ms] outbound/vless[🇯🇵 日本 01 · Tokyo]: outbound connection to api.github.com:443")
+	coreMgr.AppendRawCoreLog("+0800 2026-12-19 20:16:25 \x1b[36mINFO\x1b[0m [\x1b[38;5;159m1982045123\x1b[0m 84ms] outbound/trojan[🇭🇰 香港 01 · HKG]: outbound connection to www.gstatic.com:443")
+	coreMgr.AppendRawCoreLog("+0800 2026-12-19 20:16:26 \x1b[33mWARN\x1b[0m [\x1b[38;5;222m7731904412\x1b[0m 1.2s] outbound/hysteria2[🇸🇬 新加坡 01 · SGP]: retry handshake after timeout")
 
 	ctrl := app.NewController(store, coreMgr, sysproxy.NewController())
 	ctrl.SetAutostartHooks(
@@ -148,6 +186,10 @@ func run(outDir string, scale float32) error {
 	tt.SetLocale("zh-CN")
 	tt.SetScale(scale)
 	tt.Frame()
+
+	if err := savePNG(filepath.Join(outDir, "preview-proxies.png"), tt); err != nil {
+		return err
+	}
 
 	if err := tt.Click("订阅"); err != nil {
 		return fmt.Errorf("click subscriptions tab: %w", err)
@@ -173,7 +215,7 @@ func run(outDir string, scale float32) error {
 		return err
 	}
 
-	fmt.Printf("Saved 3 preview PNGs to %s (scale=%.2f)\n", outDir, scale)
+	fmt.Printf("Saved 4 preview PNGs to %s (scale=%.2f, emojiFontLoaded=%v)\n", outDir, scale, uiview.EmojiFontLoaded())
 	return nil
 }
 
