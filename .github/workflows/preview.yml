@@ -18,6 +18,9 @@ jobs:
         with:
           go-version-file: go.mod
 
+      - name: Fetch emoji font
+        run: go run ./cmd/genassets -fonts-only
+
       - name: Render UI preview screenshots
         run: go run ./cmd/genpreview -out preview-out -scale 1.5
 

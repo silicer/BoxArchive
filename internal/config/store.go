@@ -33,11 +33,15 @@ const (
 	CoreProxyDirect  = "direct"
 	CoreProxyActive  = "active"
 
-	DefaultUserAgent     = "sing-box"
-	DefaultIntervalHours = 24
-	DefaultSysProxyHost  = "127.0.0.1"
-	DefaultSysProxyPort  = 7890
-	MaxIntervalHours     = 24 * 30
+	DefaultUserAgent        = "sing-box"
+	DefaultIntervalHours    = 24
+	DefaultSysProxyHost     = "127.0.0.1"
+	DefaultSysProxyPort     = 7890
+	DefaultDelayTestURL     = "https://www.gstatic.com/generate_204"
+	DefaultDelayTestTimeout = 5000
+	MinDelayTestTimeoutMs   = 500
+	MaxDelayTestTimeoutMs   = 30000
+	MaxIntervalHours        = 24 * 30
 )
 
 // Settings stores global user configuration.
@@ -53,6 +57,8 @@ type Settings struct {
 	CoreProxyMode         string `json:"core_proxy_mode"`
 	GitHubMirrorURL       string `json:"github_mirror_url"`
 	CoreIncludePreRelease bool   `json:"core_include_prerelease"`
+	DelayTestURL          string `json:"delay_test_url"`
+	DelayTestTimeoutMs    int    `json:"delay_test_timeout_ms"`
 }
 
 // ManagedCore describes a downloaded or locally imported sing-box kernel entry.
@@ -98,21 +104,25 @@ type Subscription struct {
 
 // AppState is the persisted state written to state.json.
 type AppState struct {
-	Version       int            `json:"version"`
-	ActiveSubID   string         `json:"active_sub_id"`
-	ActiveCoreID  string         `json:"active_core_id"`
-	Settings      Settings       `json:"settings"`
-	Subscriptions []Subscription `json:"subscriptions"`
-	ManagedCores  []ManagedCore  `json:"managed_cores"`
+	Version             int            `json:"version"`
+	ActiveSubID         string         `json:"active_sub_id"`
+	ActiveCoreID        string         `json:"active_core_id"`
+	LastCoreRunning     bool           `json:"last_core_running"`
+	LastSysProxyEnabled bool           `json:"last_sys_proxy_enabled"`
+	Settings            Settings       `json:"settings"`
+	Subscriptions       []Subscription `json:"subscriptions"`
+	ManagedCores        []ManagedCore  `json:"managed_cores"`
 }
 
 // DefaultSettings returns sane default settings for a fresh portable install.
 func DefaultSettings() Settings {
 	return Settings{
-		DefaultUserAgent: DefaultUserAgent,
-		SysProxyHost:     DefaultSysProxyHost,
-		SysProxyPort:     DefaultSysProxyPort,
-		CoreProxyMode:    CoreProxyInherit,
+		DefaultUserAgent:   DefaultUserAgent,
+		SysProxyHost:       DefaultSysProxyHost,
+		SysProxyPort:       DefaultSysProxyPort,
+		CoreProxyMode:      CoreProxyInherit,
+		DelayTestURL:       DefaultDelayTestURL,
+		DelayTestTimeoutMs: DefaultDelayTestTimeout,
 	}
 }
 
@@ -179,6 +189,13 @@ func normalizeState(st *AppState) {
 	case CoreProxyInherit, CoreProxyDirect, CoreProxyActive:
 	default:
 		st.Settings.CoreProxyMode = CoreProxyInherit
+	}
+	st.Settings.DelayTestURL = strings.TrimSpace(st.Settings.DelayTestURL)
+	if st.Settings.DelayTestURL == "" {
+		st.Settings.DelayTestURL = DefaultDelayTestURL
+	}
+	if st.Settings.DelayTestTimeoutMs < MinDelayTestTimeoutMs || st.Settings.DelayTestTimeoutMs > MaxDelayTestTimeoutMs {
+		st.Settings.DelayTestTimeoutMs = DefaultDelayTestTimeout
 	}
 	activeFound := false
 	for i := range st.Subscriptions {
@@ -545,6 +562,28 @@ func (s *Store) SetActive(id string) error {
 	return s.saveLocked()
 }
 
+// SetLastCoreRunning persists whether the sing-box core was running before exit.
+func (s *Store) SetLastCoreRunning(running bool) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.state.LastCoreRunning == running {
+		return nil
+	}
+	s.state.LastCoreRunning = running
+	return s.saveLocked()
+}
+
+// SetLastSysProxyEnabled persists whether OS system proxy was enabled before exit.
+func (s *Store) SetLastSysProxyEnabled(enabled bool) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.state.LastSysProxyEnabled == enabled {
+		return nil
+	}
+	s.state.LastSysProxyEnabled = enabled
+	return s.saveLocked()
+}
+
 // UpdateSettings validates and persists global settings.
 func (s *Store) UpdateSettings(st Settings) error {
 	st.SingBoxPath = strings.TrimSpace(st.SingBoxPath)
@@ -563,6 +602,13 @@ func (s *Store) UpdateSettings(st Settings) error {
 	}
 	if !st.SysProxyManual && st.SysProxyPort == 0 {
 		st.SysProxyPort = DefaultSysProxyPort
+	}
+	st.DelayTestURL = strings.TrimSpace(st.DelayTestURL)
+	if st.DelayTestURL == "" {
+		st.DelayTestURL = DefaultDelayTestURL
+	}
+	if st.DelayTestTimeoutMs == 0 {
+		st.DelayTestTimeoutMs = DefaultDelayTestTimeout
 	}
 	if err := ValidateSettingsInput(st); err != nil {
 		return err
@@ -639,6 +685,14 @@ func ValidateSettingsInput(st Settings) error {
 		if st.SysProxyPort < 1 || st.SysProxyPort > 65535 {
 			return errors.New("手动系统代理端口必须在 1 到 65535 之间")
 		}
+	}
+	if strings.TrimSpace(st.DelayTestURL) != "" {
+		if err := validateHTTPURL(st.DelayTestURL); err != nil {
+			return fmt.Errorf("测速 URL 无效: %w", err)
+		}
+	}
+	if st.DelayTestTimeoutMs != 0 && (st.DelayTestTimeoutMs < MinDelayTestTimeoutMs || st.DelayTestTimeoutMs > MaxDelayTestTimeoutMs) {
+		return fmt.Errorf("测速超时必须在 %d 到 %d 毫秒之间", MinDelayTestTimeoutMs, MaxDelayTestTimeoutMs)
 	}
 	return nil
 }

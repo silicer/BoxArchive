@@ -36,6 +36,7 @@ const (
 	stopGraceTimeout    = 3 * time.Second
 	maxLogEntries       = 200
 	maxLogLineBytes     = 512
+	maxRawLogLineBytes  = 2048
 )
 
 // LogEntry holds a single log line from sing-box or the manager.
@@ -45,6 +46,7 @@ type LogEntry struct {
 	Source  string
 	Level   string
 	Message string
+	Spans   []LogSpan
 }
 
 // Snapshot is an immutable view of Manager state for UI and tray consumers.
@@ -319,7 +321,9 @@ func (m *Manager) AppendAppLog(level, message string) {
 }
 
 func (m *Manager) appendLog(entry LogEntry) {
-	entry.Message = truncateLogLine(entry.Message, maxLogLineBytes)
+	if len(entry.Spans) == 0 {
+		entry.Message = truncateLogLine(entry.Message, maxLogLineBytes)
+	}
 	m.mu.Lock()
 	m.logSeq++
 	entry.Seq = m.logSeq
@@ -540,8 +544,8 @@ func (m *Manager) readPipe(wg *sync.WaitGroup, r io.ReadCloser, defaultLevel str
 	var lineBuf []byte
 	for {
 		frag, isPrefix, err := reader.ReadLine()
-		if len(frag) > 0 && len(lineBuf) < maxLogLineBytes+16 {
-			need := (maxLogLineBytes + 16) - len(lineBuf)
+		if len(frag) > 0 && len(lineBuf) < maxRawLogLineBytes {
+			need := maxRawLogLineBytes - len(lineBuf)
 			if len(frag) > need {
 				lineBuf = append(lineBuf, frag[:need]...)
 			} else {
@@ -554,19 +558,23 @@ func (m *Manager) readPipe(wg *sync.WaitGroup, r io.ReadCloser, defaultLevel str
 			}
 		}
 		if len(lineBuf) > 0 {
-			line := strings.TrimRight(string(lineBuf), "\r\n")
+			rawLine := strings.TrimRight(string(lineBuf), "\r\n")
 			lineBuf = lineBuf[:0]
-			if line != "" {
-				lvl := inferLogLevel(line, defaultLevel)
-				if onLine != nil {
-					onLine(line)
+			if rawLine != "" {
+				plain, spans := ParseANSILine(rawLine, true, maxLogLineBytes)
+				if plain != "" {
+					lvl := inferLogLevel(plain, defaultLevel)
+					if onLine != nil {
+						onLine(plain)
+					}
+					m.appendLog(LogEntry{
+						Time:    time.Now(),
+						Source:  "sing-box",
+						Level:   lvl,
+						Message: plain,
+						Spans:   spans,
+					})
 				}
-				m.appendLog(LogEntry{
-					Time:    time.Now(),
-					Source:  "sing-box",
-					Level:   lvl,
-					Message: line,
-				})
 			}
 		}
 		if err != nil {
@@ -576,6 +584,30 @@ func (m *Manager) readPipe(wg *sync.WaitGroup, r io.ReadCloser, defaultLevel str
 }
 
 func inferLogLevel(line, fallback string) string {
+	trimmed := strings.TrimLeft(line, " \t")
+	if strings.HasPrefix(trimmed, "[") {
+		trimmed = trimmed[1:]
+	}
+	end := 0
+	for end < len(trimmed) {
+		ch := trimmed[end]
+		if (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') {
+			end++
+			continue
+		}
+		break
+	}
+	if end > 0 {
+		switch strings.ToLower(trimmed[:end]) {
+		case "fatal", "panic", "error":
+			return "error"
+		case "warn", "warning":
+			return "warn"
+		case "info", "debug", "trace":
+			return "info"
+		}
+	}
+
 	lower := strings.ToLower(line)
 	switch {
 	case strings.Contains(lower, "fatal") || strings.Contains(lower, "error") || strings.Contains(lower, "panic"):

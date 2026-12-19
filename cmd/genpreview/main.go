@@ -149,6 +149,10 @@ func run(outDir string, scale float32) error {
 	tt.SetScale(scale)
 	tt.Frame()
 
+	if err := tt.Click("订阅"); err != nil {
+		return fmt.Errorf("click subscriptions tab: %w", err)
+	}
+	tt.Frame()
 	if err := savePNG(filepath.Join(outDir, "preview-subscriptions.png"), tt); err != nil {
 		return err
 	}

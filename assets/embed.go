@@ -45,6 +45,10 @@ var (
 	//go:embed background/Common_Top_Menu_Bg.png
 	TopMenuBgPNG []byte
 
+	// NavProxiesSVG is the original BA-style icon for Proxies.
+	//go:embed icons/nav-proxies.svg
+	NavProxiesSVG []byte
+
 	// NavSubscriptionsSVG is the original BA-style icon for Subscriptions.
 	//go:embed icons/nav-subscriptions.svg
 	NavSubscriptionsSVG []byte

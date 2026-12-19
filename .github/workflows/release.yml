@@ -40,6 +40,9 @@ jobs:
         with:
           go-version-file: go.mod
 
+      - name: Fetch emoji font
+        run: go run ./cmd/genassets -fonts-only
+
       - name: Build and package all platforms
         run: |
           set -euo pipefail

@@ -513,16 +513,17 @@ func BAInput(c *ui.Context, key any, val *string, placeholder string, invalid bo
 	return in
 }
 
-// NavTab identifies the 3 main pages in the bottom navigation bar.
+// NavTab identifies the 4 main pages in the bottom navigation bar.
 type NavTab int
 
 const (
-	TabSubscriptions NavTab = iota
+	TabProxies NavTab = iota
+	TabSubscriptions
 	TabLogs
 	TabSettings
 )
 
-// BottomNav renders the BA-style bottom navigation bar with 3 items and subtle
+// BottomNav renders the BA-style bottom navigation bar with 4 items and subtle
 // △ × ＋ ○ meta decoration on the right edge.
 func BottomNav(c *ui.Context, active *NavTab, badgeSubs int) {
 	a := loadAssets()
@@ -531,6 +532,7 @@ func BottomNav(c *ui.Context, active *NavTab, badgeSubs int) {
 		label string
 		icon  *ui.SVG
 	}{
+		{TabProxies, "代理", a.NavProxiesSVG},
 		{TabSubscriptions, "订阅", a.NavSubsSVG},
 		{TabLogs, "日志", a.NavLogsSVG},
 		{TabSettings, "设置", a.NavSettingsSVG},

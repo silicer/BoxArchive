@@ -63,6 +63,7 @@ type decodedAssets struct {
 	PoliLight4     *ui.Bitmap
 	AngleDeco      *ui.Bitmap
 	TopMenuBg      *ui.Bitmap
+	NavProxiesSVG  *ui.SVG
 	NavSubsSVG     *ui.SVG
 	NavLogsSVG     *ui.SVG
 	NavSettingsSVG *ui.SVG
@@ -88,11 +89,16 @@ var (
 
 	softwareModeDetected atomic.Bool
 
-	svgOnce   sync.Once
-	svgSubs   *ui.SVG
-	svgLogs   *ui.SVG
-	svgSets   *ui.SVG
-	svgShapes *ui.SVG
+	emojiFontOnce   sync.Once
+	emojiFontErr    error
+	emojiFontLoaded atomic.Bool
+
+	svgOnce    sync.Once
+	svgProxies *ui.SVG
+	svgSubs    *ui.SVG
+	svgLogs    *ui.SVG
+	svgSets    *ui.SVG
+	svgShapes  *ui.SVG
 )
 
 // IsSoftwareRenderMode reports whether the window is running in software rendering mode.
@@ -217,21 +223,22 @@ func fillDiagonalBand(dst *image.RGBA, xBot0, xTop0, xTop1, xBot1, alpha float64
 	}
 }
 
-func loadSVGs() (*ui.SVG, *ui.SVG, *ui.SVG, *ui.SVG) {
+func loadSVGs() (*ui.SVG, *ui.SVG, *ui.SVG, *ui.SVG, *ui.SVG) {
 	svgOnce.Do(func() {
+		svgProxies = ui.MustParseSVG(assets.NavProxiesSVG)
 		svgSubs = ui.MustParseSVG(assets.NavSubscriptionsSVG)
 		svgLogs = ui.MustParseSVG(assets.NavLogsSVG)
 		svgSets = ui.MustParseSVG(assets.NavSettingsSVG)
 		svgShapes = ui.MustParseSVG(assets.DecoShapesSVG)
 	})
-	return svgSubs, svgLogs, svgSets, svgShapes
+	return svgProxies, svgSubs, svgLogs, svgSets, svgShapes
 }
 
 func loadAssets() *decodedAssets {
 	assetsMu.Lock()
 	defer assetsMu.Unlock()
 	if baAssets == nil {
-		s1, s2, s3, s4 := loadSVGs()
+		s0, s1, s2, s3, s4 := loadSVGs()
 		baAssets = &decodedAssets{
 			BrandLogo:      mustDecodeBitmap(assets.BrandLogoPNG),
 			ScenarioBg:     mustDecodeBitmap(assets.ScenarioBgPNG),
@@ -239,6 +246,7 @@ func loadAssets() *decodedAssets {
 			PoliLight4:     mustDecodeBitmap(assets.BGPoliLight4PNG),
 			AngleDeco:      mustDecodeBitmap(assets.AngleBtnDecoPNG),
 			TopMenuBg:      mustDecodeBitmap(assets.TopMenuBgPNG),
+			NavProxiesSVG:  s0,
 			NavSubsSVG:     s1,
 			NavLogsSVG:     s2,
 			NavSettingsSVG: s3,
@@ -304,8 +312,55 @@ func mustDecodeBitmap(data []byte) *ui.Bitmap {
 	return bmp
 }
 
+// EmojiFontFamily is the registered family name of the embedded COLR/CPAL emoji font.
+const EmojiFontFamily = "Twemoji Mozilla"
+
+// RegisterEmbeddedFonts registers the soft-embedded Twemoji Mozilla font once
+// before any window or tester creates its text engine. Returns nil when the font
+// was not bundled (e.g., macOS or local clone before running -fonts-only).
+func RegisterEmbeddedFonts() error {
+	emojiFontOnce.Do(func() {
+		data := assets.EmojiFontTTF()
+		if len(data) == 0 {
+			return
+		}
+		if err := ui.RegisterFont(data, EmojiFontFamily); err != nil {
+			emojiFontErr = err
+			return
+		}
+		emojiFontLoaded.Store(true)
+	})
+	return emojiFontErr
+}
+
+// EmojiFontLoaded reports whether Twemoji Mozilla was successfully registered.
+func EmojiFontLoaded() bool {
+	return emojiFontLoaded.Load()
+}
+
+// UIFontFamily returns the global UI font stack placing Twemoji Mozilla right
+// after system-ui so it overrides Segoe UI Emoji for flags and emojis without
+// hijacking ASCII digits, '#', or '*'.
+func UIFontFamily() string {
+	if emojiFontLoaded.Load() {
+		return "system-ui, " + EmojiFontFamily
+	}
+	return ""
+}
+
+// MonoFontFamily returns the monospace font stack placing Twemoji Mozilla right
+// after monospace for logs and paths.
+func MonoFontFamily() string {
+	if emojiFontLoaded.Load() {
+		return "monospace, " + EmojiFontFamily
+	}
+	return "monospace"
+}
+
 func applyBATheme(c *ui.Context) {
+	_ = RegisterEmbeddedFonts()
 	t := *ui.LightTheme()
+	t.Font = UIFontFamily()
 	t.Background = ColorBgBase
 	t.Surface = ColorWhite
 	t.SurfaceHover = ColorPaleBlue

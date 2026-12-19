@@ -17,6 +17,9 @@ data/
 rsrc_windows_arm64.syso
 rsrc_windows_386.syso
 
+# Downloaded emoji fonts (fetched at build/CI time)
+assets/fonts/*.ttf
+
 # OS & editor files
 .DS_Store
 Thumbs.db

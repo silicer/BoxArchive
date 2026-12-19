@@ -11,13 +11,17 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/egoist/mygo/ui"
 
+	"boxarchive/assets"
 	"boxarchive/internal/app"
 	"boxarchive/internal/config"
 	"boxarchive/internal/core"
@@ -428,5 +432,231 @@ func TestAppViewKernelManagerImportSwitchDeleteAndDownload(t *testing.T) {
 	}
 	if _, err := os.Stat(localBin); err != nil {
 		t.Fatalf("expected original imported binary preserved on disk, err=%v", err)
+	}
+}
+
+func TestAppViewLogsANSIRenderingAndCopy(t *testing.T) {
+	view, ctrl := newTestView(t, true)
+
+	// Build a minimal cross-platform fake sing-box emitting ANSI-colored output.
+	dir := t.TempDir()
+	src := filepath.Join(dir, "main.go")
+	code := `package main
+import (
+	"fmt"
+	"os"
+	"os/signal"
+	"syscall"
+	"time"
+)
+func main() {
+	fmt.Println("+0800 2026-12-19 20:16:24 \x1b[36mINFO\x1b[0m [\x1b[38;5;225m4203691985\x1b[0m 271ms] outbound/vless: outbound connection to api.github.com:443")
+	sig := make(chan os.Signal, 1)
+	signal.Notify(sig, syscall.SIGTERM, syscall.SIGINT)
+	select {
+	case <-sig:
+	case <-time.After(10 * time.Second):
+	}
+}
+`
+	if err := os.WriteFile(src, []byte(code), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	bin := filepath.Join(dir, config.CoreBinaryName())
+	goBin := filepath.Join(runtime.GOROOT(), "bin", "go")
+	if runtime.GOOS == "windows" {
+		goBin += ".exe"
+	}
+	if out, err := exec.Command(goBin, "build", "-o", bin, src).CombinedOutput(); err != nil {
+		t.Fatalf("build ansi log emitter: %v\n%s", err, string(out))
+	}
+	cfgPath := filepath.Join(dir, "profile.json")
+	if err := os.WriteFile(cfgPath, []byte(`{}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := ctrl.Core().Start(bin, cfgPath, filepath.Join(dir, "work")); err != nil {
+		t.Fatalf("start ansi log emitter: %v", err)
+	}
+	defer ctrl.Core().Stop()
+
+	tt := ui.NewTesterWith(view.View, 920, 660, ui.TesterOptions{
+		Preferences: ui.Preferences{ReduceMotion: true},
+	})
+	if err := tt.Click("日志"); err != nil {
+		t.Fatalf("click Logs tab: %v", err)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		tt.Advance(250 * time.Millisecond)
+		tt.Frame()
+		if tt.HasText("INFO [4203691985 271ms]") {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if !tt.HasText("INFO [4203691985 271ms]") {
+		t.Fatalf("expected clean ANSI-rendered log line, got texts: %v", tt.Texts())
+	}
+	for _, txt := range tt.Texts() {
+		if strings.Contains(txt, "[36m") || strings.Contains(txt, "[38;5;225m") || strings.Contains(txt, "+0800 2026-12-19") {
+			t.Fatalf("unexpected raw escape or duplicate timestamp in UI text: %q", txt)
+		}
+	}
+
+	if err := tt.Click("复制日志"); err != nil {
+		t.Fatalf("click copy logs: %v", err)
+	}
+	clip := tt.Clipboard()
+	if !strings.Contains(clip, "INFO [4203691985 271ms]") {
+		t.Fatalf("expected clean log line in clipboard, got: %q", clip)
+	}
+	if strings.Contains(clip, "\x1b") || strings.Contains(clip, "[36m") || strings.Contains(clip, "+0800 2026-12-19") {
+		t.Fatalf("clipboard contains raw ANSI or duplicate timestamp: %q", clip)
+	}
+}
+
+func TestAppViewProxiesOfflinePreviewAndLiveControl(t *testing.T) {
+	paths := config.NewPaths(filepath.Join(t.TempDir(), "data"))
+	store, err := config.OpenStore(paths)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st := store.Snapshot().Settings
+	st.ReduceMotion = true
+	if err := store.UpdateSettings(st); err != nil {
+		t.Fatal(err)
+	}
+
+	sub, err := store.UpsertSubscription(config.Subscription{
+		Name: "DemoSub",
+		URL:  "https://example.com/demo.json",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	profile := `{
+		"inbounds": [{"type": "mixed", "listen": "127.0.0.1", "listen_port": 7890}],
+		"outbounds": [
+			{"tag": "Proxy", "type": "selector", "default": "JP-1", "outbounds": ["JP-1", "SG-2", "Auto"]},
+			{"tag": "Auto", "type": "urltest", "outbounds": ["JP-1", "SG-2"]},
+			{"tag": "JP-1", "type": "vless"},
+			{"tag": "SG-2", "type": "trojan"}
+		]
+	}`
+	if err := os.WriteFile(paths.ProfilePath(sub.ID), []byte(profile), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	coreMgr := core.NewManager(core.WithHealthWindow(100 * time.Millisecond))
+	t.Cleanup(func() { _ = coreMgr.Stop() })
+	ctrl := app.NewController(store, coreMgr, sysproxy.NewController())
+	ctrl.SetAutostartHooks(func() bool { return false }, func(bool) error { return nil })
+
+	// With an existing subscription, default active tab should be TabProxies.
+	view := NewAppView(ctrl)
+	if view.activeTab != TabProxies {
+		t.Fatalf("expected default activeTab=TabProxies, got %v", view.activeTab)
+	}
+
+	tt := ui.NewTesterWith(view.View, 980, 680, ui.TesterOptions{
+		Preferences: ui.Preferences{ReduceMotion: true},
+	})
+
+	if !tt.HasText("离线预览") {
+		t.Fatalf("expected offline preview badge, texts: %v", tt.Texts())
+	}
+	if !tt.HasText("立即启动内核") {
+		t.Fatalf("expected start core banner button, texts: %v", tt.Texts())
+	}
+	if !tt.HasText("JP-1") || !tt.HasText("SG-2") {
+		t.Fatalf("expected offline preview nodes JP-1 & SG-2, texts: %v", tt.Texts())
+	}
+
+	// Switch group to Auto.
+	if err := tt.Click("Auto"); err != nil {
+		t.Fatalf("click Auto group: %v", err)
+	}
+	if view.selectedProxyGroup != "Auto" {
+		t.Fatalf("selectedProxyGroup = %q, want Auto", view.selectedProxyGroup)
+	}
+
+	// Filter nodes via search box and toggle sort order.
+	view.proxySearch = "sg"
+	tt.Frame()
+	if !tt.HasText("共 1 项") || !tt.HasText("测速 SG-2") || tt.HasText("测速 JP-1") {
+		t.Fatalf("expected search filter 'sg' to keep only SG-2 node card, texts: %v", tt.Texts())
+	}
+	view.proxySearch = ""
+	if err := tt.Click("默认顺序"); err != nil {
+		t.Fatalf("click sort toggle: %v", err)
+	}
+	if !view.proxySortByDelay || !tt.HasText("延迟升序") {
+		t.Fatal("expected sort toggled to 延迟升序")
+	}
+
+	// Verify delay test settings validation & persistence under 设置 -> 代理与更新.
+	if err := tt.Click("设置"); err != nil {
+		t.Fatalf("click Settings tab: %v", err)
+	}
+	if err := tt.Click("代理与更新"); err != nil {
+		t.Fatalf("click proxy category: %v", err)
+	}
+	if !tt.HasText("节点延迟测试（Clash API 回退）") {
+		t.Fatalf("expected delay test settings section, texts: %v", tt.Texts())
+	}
+	view.settingsDelayTimeoutText = "100"
+	view.settingsDirty = true
+	tt.Frame()
+	if err := tt.Click("保存设置"); err != nil {
+		t.Fatalf("click save invalid timeout: %v", err)
+	}
+	if !tt.HasText("测速超时必须在 500 到 30000 毫秒之间") {
+		t.Fatalf("expected delay timeout validation error, texts: %v", tt.Texts())
+	}
+	view.settingsDraft.DelayTestURL = "https://cp.cloudflare.com/generate_204"
+	view.settingsDelayTimeoutText = "3000"
+	tt.Frame()
+	if err := tt.Click("保存设置"); err != nil {
+		t.Fatalf("click save valid delay settings: %v", err)
+	}
+	saved := ctrl.Snapshot().AppState.Settings
+	if saved.DelayTestURL != "https://cp.cloudflare.com/generate_204" || saved.DelayTestTimeoutMs != 3000 {
+		t.Fatalf("unexpected saved delay test settings: %+v", saved)
+	}
+}
+
+func TestEmojiFontFamilyHelpersAndSoftEmbed(t *testing.T) {
+	orig := emojiFontLoaded.Load()
+	t.Cleanup(func() { emojiFontLoaded.Store(orig) })
+
+	emojiFontLoaded.Store(false)
+	if got := UIFontFamily(); got != "" {
+		t.Fatalf("UIFontFamily(unloaded) = %q, want empty", got)
+	}
+	if got := MonoFontFamily(); got != "monospace" {
+		t.Fatalf("MonoFontFamily(unloaded) = %q, want monospace", got)
+	}
+
+	emojiFontLoaded.Store(true)
+	if got := UIFontFamily(); got != "system-ui, "+EmojiFontFamily {
+		t.Fatalf("UIFontFamily(loaded) = %q, want system-ui, %s", got, EmojiFontFamily)
+	}
+	if got := MonoFontFamily(); got != "monospace, "+EmojiFontFamily {
+		t.Fatalf("MonoFontFamily(loaded) = %q, want monospace, %s", got, EmojiFontFamily)
+	}
+
+	// RegisterEmbeddedFonts must be idempotent and never panic even on headless Linux.
+	_ = RegisterEmbeddedFonts()
+	_ = RegisterEmbeddedFonts()
+
+	if data := assets.EmojiFontTTF(); len(data) > 0 {
+		if len(data) < 4 || string(data[:4]) != "\x00\x01\x00\x00" {
+			t.Fatalf("embedded font does not start with TrueType sfnt signature")
+		}
+		sum := sha256.Sum256(data)
+		const wantSHA = "6d90152ee0d29e82fe2a87793af5aa4b7ad13e6538360889e141e81ed299ee8e"
+		if got := hex.EncodeToString(sum[:]); got != wantSHA {
+			t.Fatalf("embedded font SHA256 = %s, want %s", got, wantSHA)
+		}
 	}
 }

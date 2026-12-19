@@ -102,6 +102,7 @@ func (v *AppView) renderSettings(c *ui.Context, st app.UIState, reduceMotion boo
 					}).Clicked() {
 						v.settingsDraft = st.AppState.Settings
 						v.settingsPortText = fmt.Sprintf("%d", st.AppState.Settings.SysProxyPort)
+						v.settingsDelayTimeoutText = fmt.Sprintf("%d", st.AppState.Settings.DelayTestTimeoutMs)
 						v.settingsDirty = false
 						v.settingsErr = ""
 					}
@@ -217,7 +218,7 @@ func (v *AppView) renderSettingsKernel(c *ui.Context, st app.UIState, reduceMoti
 		ui.Text(c, "所有状态配置、订阅缓存、备份、托管内核（data/cores/）和 sing-box 运行工作目录均保存在以下便携位置：").
 			FontSize(12).TextColor(ColorSecondaryText)
 		ui.Row(c).FillWidth().Padding(10, 12).Radius(4).Background(ColorPaleBlue).AlignItems(ui.Center).Gap(10).Children(func() {
-			ui.Text(c, st.DataDir).Grow(1).Font("monospace").FontSize(12).TextColor(ColorNavy).LetterSpacing(0)
+			ui.Text(c, st.DataDir).Grow(1).Font(MonoFontFamily()).FontSize(12).TextColor(ColorNavy).LetterSpacing(0)
 			if BAButton(c, ButtonOpts{
 				Key:          "copy-datadir",
 				Label:        "复制",
@@ -284,6 +285,27 @@ func (v *AppView) renderSettingsProxyAndUpdate(c *ui.Context, st app.UIState) {
 			})
 		}
 	})
+
+	settingGroup(c, "节点延迟测试（Clash API 回退）", func() {
+		ui.Text(c, "使用 sing-box 1.14+ 原生 API 时由内核自身 URLTest 参数测速；在旧版本 Clash API 回退模式下将使用以下测速地址与超时时间。").
+			FontSize(12).TextColor(ColorSecondaryText)
+		ui.Row(c).FillWidth().Gap(12).Children(func() {
+			ui.Box(c).Grow(2).Children(func() {
+				ui.Field(c, "测速 URL", func() {
+					if BAInput(c, "set-delay-url", &v.settingsDraft.DelayTestURL, "https://www.gstatic.com/generate_204", false).Changed() {
+						v.settingsDirty = true
+					}
+				})
+			})
+			ui.Box(c).Grow(1).Children(func() {
+				ui.Field(c, "超时毫秒 (500–30000)", func() {
+					if BAInput(c, "set-delay-timeout", &v.settingsDelayTimeoutText, "5000", false).Changed() {
+						v.settingsDirty = true
+					}
+				})
+			})
+		})
+	})
 }
 
 func (v *AppView) renderSettingsSystem(c *ui.Context, st app.UIState) {
@@ -292,7 +314,7 @@ func (v *AppView) renderSettingsSystem(c *ui.Context, st app.UIState) {
 		ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(12).Children(func() {
 			ui.Column(c).Grow(1).Gap(2).Children(func() {
 				ui.Text(c, "开机自动启动").FontSize(13).Bold().TextColor(ColorNavy)
-				ui.Text(c, "开机自启时将静默隐藏到系统托盘，并自动启动已启用的 sing-box 订阅").FontSize(11.5).TextColor(ColorSecondaryText)
+				ui.Text(c, "开机自启时将静默隐藏到系统托盘；若上次退出前内核处于运行状态，将自动恢复启动").FontSize(11.5).TextColor(ColorSecondaryText)
 			})
 			if ui.Switch(c.Key("set-open-login"), &openAtLogin).Label("开机自动启动").Changed() {
 				go func(target bool) { _ = v.ctrl.SetOpenAtLogin(target) }(openAtLogin)
@@ -343,6 +365,12 @@ func (v *AppView) submitSettings(c *ui.Context) {
 		}
 		draft.SysProxyPort = port
 	}
+	timeoutMs, err := strconv.Atoi(strings.TrimSpace(v.settingsDelayTimeoutText))
+	if err != nil {
+		v.settingsErr = "测速超时必须是 500 到 30000 之间的整数（毫秒）"
+		return
+	}
+	draft.DelayTestTimeoutMs = timeoutMs
 	if err := v.ctrl.SaveSettings(draft); err != nil {
 		v.settingsErr = err.Error()
 		return

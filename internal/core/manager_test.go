@@ -3,11 +3,13 @@ package core
 import (
 	"context"
 	"errors"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -321,5 +323,36 @@ func main() {
 	}
 	if !mgr.IsRunning() || mgr.Snapshot().BinaryPath != binGood {
 		t.Fatalf("expected rollback to binGood, running=%v bin=%q", mgr.IsRunning(), mgr.Snapshot().BinaryPath)
+	}
+}
+
+func TestReadPipeParsesANSITimestampAndLevel(t *testing.T) {
+	mgr := NewManager()
+	raw := "+0800 2026-12-19 20:16:24 \x1b[36mINFO\x1b[0m [\x1b[38;5;225m4203691985\x1b[0m 271ms] outbound/vless: outbound connection to error.example.com:443\n"
+	var seen string
+	var wg sync.WaitGroup
+	wg.Add(1)
+	mgr.readPipe(&wg, io.NopCloser(strings.NewReader(raw)), "warn", func(s string) { seen = s })
+	wg.Wait()
+
+	logs := mgr.Logs()
+	if len(logs) != 1 {
+		t.Fatalf("expected 1 log entry, got %d", len(logs))
+	}
+	e := logs[0]
+	if e.Level != "info" {
+		t.Fatalf("Level = %q, want info (must not misclassify domain containing 'error')", e.Level)
+	}
+	wantMsg := "INFO [4203691985 271ms] outbound/vless: outbound connection to error.example.com:443"
+	if e.Message != wantMsg || seen != wantMsg {
+		t.Fatalf("Message = %q, onLine = %q, want %q", e.Message, seen, wantMsg)
+	}
+	if len(e.Spans) == 0 {
+		t.Fatal("expected parsed ANSI spans preserved on LogEntry")
+	}
+	for _, sp := range e.Spans {
+		if sp.HasFG && ContrastOnWhite(sp.FG) < minLogContrastOnWhite {
+			t.Fatalf("span %q contrast %.2f < %.2f", sp.Text, ContrastOnWhite(sp.FG), minLogContrastOnWhite)
+		}
 	}
 }

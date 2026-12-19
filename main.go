@@ -65,6 +65,9 @@ func main() {
 	applyRendererMode(store.Snapshot().Settings.DisableGPU, userSetGPUEnv)
 
 	coreMgr := core.NewManager()
+	if err := uiview.RegisterEmbeddedFonts(); err != nil {
+		coreMgr.AppendAppLog("warn", fmt.Sprintf("注册内置 Emoji 字体失败（将回退系统字体）: %v", err))
+	}
 	sp := sysproxy.NewController()
 	ctrl := app.NewController(store, coreMgr, sp)
 	ctrl.SetSettingsSavedHook(func(st config.Settings) {

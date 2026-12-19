@@ -5,19 +5,25 @@ package main
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/binary"
+	"encoding/hex"
 	"flag"
 	"fmt"
 	"image"
 	"image/color"
 	"image/png"
+	"io"
 	"log"
 	"math"
+	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 	"unicode/utf16"
 
 	"golang.org/x/image/draw"
@@ -28,6 +34,13 @@ import (
 	"golang.org/x/image/vector"
 )
 
+const (
+	twemojiVersion  = "v0.7.0"
+	twemojiURL      = "https://github.com/mozilla/twemoji-colr/releases/download/v0.7.0/Twemoji.Mozilla.ttf"
+	twemojiSHA256   = "6d90152ee0d29e82fe2a87793af5aa4b7ad13e6538360889e141e81ed299ee8e"
+	maxEmojiFontLen = 16 << 20
+)
+
 func main() {
 	if err := run(); err != nil {
 		log.Fatal(err)
@@ -36,9 +49,16 @@ func main() {
 
 func run() error {
 	sysoOnly := flag.Bool("syso-only", false, "regenerate rsrc_windows_<arch>.syso from existing assets/app-icon.png")
+	fontsOnly := flag.Bool("fonts-only", false, "download and verify assets/fonts/TwemojiMozilla.ttf")
+	mirrorFlag := flag.String("mirror", "", "optional GitHub mirror URL prefix for font downloads")
 	archFlag := flag.String("arch", "amd64", "target Windows architecture (amd64, arm64, 386)")
 	versionFlag := flag.String("version", "0.1.0", "Windows version resource string")
 	flag.Parse()
+
+	if *fontsOnly {
+		dstPath := filepath.Join("assets", "fonts", "TwemojiMozilla.ttf")
+		return fetchEmojiFont(dstPath, *mirrorFlag)
+	}
 
 	if *sysoOnly {
 		appIconBytes, err := os.ReadFile(filepath.Join("assets", "app-icon.png"))
@@ -102,6 +122,85 @@ func run() error {
 
 	fmt.Printf("Generated assets/brand-logo.png (%dx%d), tray icons, assets/app-icon.png (1024x1024), and rsrc_windows_amd64.syso (%d bytes)\n",
 		logo.Bounds().Dx(), logo.Bounds().Dy(), len(syso))
+	return nil
+}
+
+func fetchEmojiFont(dstPath, mirrorURL string) error {
+	if err := os.MkdirAll(filepath.Dir(dstPath), 0o755); err != nil {
+		return fmt.Errorf("create fonts dir: %w", err)
+	}
+	if existing, err := os.ReadFile(dstPath); err == nil {
+		sum := sha256.Sum256(existing)
+		if hex.EncodeToString(sum[:]) == twemojiSHA256 {
+			fmt.Printf("Emoji font already present and verified: %s (%d bytes, %s)\n", dstPath, len(existing), twemojiVersion)
+			return nil
+		}
+	}
+
+	targetURL := twemojiURL
+	if trimmed := strings.TrimRight(strings.TrimSpace(mirrorURL), "/"); trimmed != "" {
+		targetURL = trimmed + "/" + twemojiURL
+	}
+
+	client := &http.Client{
+		Transport: http.DefaultTransport,
+		Timeout:   60 * time.Second,
+	}
+	resp, err := client.Get(targetURL)
+	if err != nil {
+		return fmt.Errorf("download %s: %w", targetURL, err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("download %s: unexpected HTTP %d", targetURL, resp.StatusCode)
+	}
+
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxEmojiFontLen+1))
+	if err != nil {
+		return fmt.Errorf("read font body: %w", err)
+	}
+	if len(data) > maxEmojiFontLen {
+		return fmt.Errorf("downloaded font exceeds %d bytes limit", maxEmojiFontLen)
+	}
+	sum := sha256.Sum256(data)
+	gotSHA := hex.EncodeToString(sum[:])
+	if gotSHA != twemojiSHA256 {
+		return fmt.Errorf("emoji font SHA256 mismatch: got %s, want %s", gotSHA, twemojiSHA256)
+	}
+
+	tmp, err := os.CreateTemp(filepath.Dir(dstPath), ".tmp-font-*")
+	if err != nil {
+		return fmt.Errorf("create temp font file: %w", err)
+	}
+	tmpPath := tmp.Name()
+	defer func() {
+		if tmpPath != "" {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return fmt.Errorf("write temp font file: %w", err)
+	}
+	if err := tmp.Chmod(0o644); err != nil {
+		_ = tmp.Close()
+		return fmt.Errorf("chmod temp font file: %w", err)
+	}
+	if err := tmp.Close(); err != nil {
+		return fmt.Errorf("close temp font file: %w", err)
+	}
+	if err := os.Rename(tmpPath, dstPath); err != nil {
+		if runtime.GOOS == "windows" {
+			_ = os.Remove(dstPath)
+			if rerr := os.Rename(tmpPath, dstPath); rerr != nil {
+				return fmt.Errorf("replace %s: %w", dstPath, rerr)
+			}
+		} else {
+			return fmt.Errorf("replace %s: %w", dstPath, err)
+		}
+	}
+	tmpPath = ""
+	fmt.Printf("Downloaded and verified %s (%d bytes, sha256=%s)\n", dstPath, len(data), gotSHA)
 	return nil
 }
 

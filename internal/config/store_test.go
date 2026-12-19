@@ -253,3 +253,71 @@ func TestManagedCoresSettingsAndPathSanitization(t *testing.T) {
 		t.Fatal("expected error setting nonexistent ActiveCoreID")
 	}
 }
+
+func TestDelayTestSettingsAndPreExitState(t *testing.T) {
+	paths := NewPaths(filepath.Join(t.TempDir(), "data"))
+	st, err := OpenStore(paths)
+	if err != nil {
+		t.Fatalf("OpenStore: %v", err)
+	}
+
+	// RuntimeConfigPath stays under work/ and sanitizes traversal.
+	rp := paths.RuntimeConfigPath("../bad/sub")
+	if filepath.Dir(rp) != paths.WorkDir() {
+		t.Fatalf("RuntimeConfigPath escaped WorkDir: %q", rp)
+	}
+
+	snap := st.Snapshot()
+	if snap.Settings.DelayTestURL != DefaultDelayTestURL {
+		t.Fatalf("DelayTestURL = %q, want %q", snap.Settings.DelayTestURL, DefaultDelayTestURL)
+	}
+	if snap.Settings.DelayTestTimeoutMs != DefaultDelayTestTimeout {
+		t.Fatalf("DelayTestTimeoutMs = %d, want %d", snap.Settings.DelayTestTimeoutMs, DefaultDelayTestTimeout)
+	}
+
+	if err := st.UpdateSettings(Settings{DelayTestURL: "ftp://bad"}); err == nil {
+		t.Fatal("expected DelayTestURL validation error")
+	}
+	if err := st.UpdateSettings(Settings{DelayTestTimeoutMs: 100}); err == nil {
+		t.Fatal("expected DelayTestTimeoutMs low bound error")
+	}
+	if err := st.UpdateSettings(Settings{DelayTestTimeoutMs: 60000}); err == nil {
+		t.Fatal("expected DelayTestTimeoutMs high bound error")
+	}
+
+	if err := st.UpdateSettings(Settings{
+		DelayTestURL:       "https://cp.cloudflare.com/generate_204",
+		DelayTestTimeoutMs: 3500,
+	}); err != nil {
+		t.Fatalf("UpdateSettings valid delay test: %v", err)
+	}
+	if err := st.SetLastCoreRunning(true); err != nil {
+		t.Fatalf("SetLastCoreRunning: %v", err)
+	}
+	if err := st.SetLastSysProxyEnabled(true); err != nil {
+		t.Fatalf("SetLastSysProxyEnabled: %v", err)
+	}
+
+	st2, err := OpenStore(paths)
+	if err != nil {
+		t.Fatalf("re-open Store: %v", err)
+	}
+	snap2 := st2.Snapshot()
+	if snap2.Settings.DelayTestURL != "https://cp.cloudflare.com/generate_204" || snap2.Settings.DelayTestTimeoutMs != 3500 {
+		t.Fatalf("unexpected persisted delay test settings: %+v", snap2.Settings)
+	}
+	if !snap2.LastCoreRunning || !snap2.LastSysProxyEnabled {
+		t.Fatalf("expected pre-exit flags persisted, got running=%v sysproxy=%v", snap2.LastCoreRunning, snap2.LastSysProxyEnabled)
+	}
+
+	if err := st2.SetLastCoreRunning(false); err != nil {
+		t.Fatal(err)
+	}
+	if err := st2.SetLastSysProxyEnabled(false); err != nil {
+		t.Fatal(err)
+	}
+	snap3 := st2.Snapshot()
+	if snap3.LastCoreRunning || snap3.LastSysProxyEnabled {
+		t.Fatalf("expected cleared flags, got %+v", snap3)
+	}
+}

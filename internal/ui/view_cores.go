@@ -49,7 +49,7 @@ func (v *AppView) renderCoreCurrentGroup(c *ui.Context, st app.UIState, reduceMo
 			pathText = "尚未启动或未检测到可用 sing-box 可执行文件"
 		}
 		ui.Box(c).FillWidth().Padding(8, 12).Radius(4).Background(ColorPaleBlue).Children(func() {
-			ui.Text(c, pathText).Font("monospace").FontSize(12).TextColor(ColorNavy).LetterSpacing(0)
+			ui.Text(c, pathText).Font(MonoFontFamily()).FontSize(12).TextColor(ColorNavy).LetterSpacing(0)
 		})
 
 		v.coreCheckMu.Lock()
@@ -271,7 +271,7 @@ func (v *AppView) renderCoreListGroup(c *ui.Context, st app.UIState, reduceMotio
 						ui.Text(c, item.Version).FontSize(12).TextColor(ColorSecondaryText).SingleLine()
 					}
 					if resolvedPath != "" {
-						ui.Text(c, resolvedPath).Font("monospace").FontSize(11.5).TextColor(ColorMutedText).SingleLine().LetterSpacing(0)
+						ui.Text(c, resolvedPath).Font(MonoFontFamily()).FontSize(11.5).TextColor(ColorMutedText).SingleLine().LetterSpacing(0)
 					}
 				})
 			})

@@ -94,26 +94,38 @@ type AppView struct {
 	cachedLogs     []core.LogEntry
 	cachedLogSeq   uint64
 
-	settingsTab      int
-	settingsDraft    config.Settings
-	settingsPortText string
-	settingsDirty    bool
-	settingsErr      string
-	binCheckMu       sync.Mutex
-	binCheckLoading  bool
-	binCheckOK       string
-	binCheckErr      string
+	selectedProxyGroup string
+	proxySearch        string
+	proxySortByDelay   bool
+	proxyGridList      ui.ListState
+
+	settingsTab              int
+	settingsDraft            config.Settings
+	settingsPortText         string
+	settingsDelayTimeoutText string
+	settingsDirty            bool
+	settingsErr              string
+	binCheckMu               sync.Mutex
+	binCheckLoading          bool
+	binCheckOK               string
+	binCheckErr              string
 }
 
 // NewAppView creates the root AppView bound to ctrl.
 func NewAppView(ctrl *app.Controller) *AppView {
+	_ = RegisterEmbeddedFonts()
 	snap := ctrl.Snapshot()
+	defaultTab := TabSubscriptions
+	if len(snap.AppState.Subscriptions) > 0 {
+		defaultTab = TabProxies
+	}
 	return &AppView{
-		ctrl:             ctrl,
-		activeTab:        TabSubscriptions,
-		logsAutoScroll:   true,
-		settingsDraft:    snap.AppState.Settings,
-		settingsPortText: fmt.Sprintf("%d", snap.AppState.Settings.SysProxyPort),
+		ctrl:                     ctrl,
+		activeTab:                defaultTab,
+		logsAutoScroll:           true,
+		settingsDraft:            snap.AppState.Settings,
+		settingsPortText:         fmt.Sprintf("%d", snap.AppState.Settings.SysProxyPort),
+		settingsDelayTimeoutText: fmt.Sprintf("%d", snap.AppState.Settings.DelayTestTimeoutMs),
 	}
 }
 
@@ -125,6 +137,7 @@ func (v *AppView) View(c *ui.Context) {
 	if !v.settingsDirty {
 		v.settingsDraft = st.AppState.Settings
 		v.settingsPortText = fmt.Sprintf("%d", st.AppState.Settings.SysProxyPort)
+		v.settingsDelayTimeoutText = fmt.Sprintf("%d", st.AppState.Settings.DelayTestTimeoutMs)
 	}
 
 	if st.Notice.ID != 0 && st.Notice.ID != v.lastNoticeID && st.Notice.Message != "" {
@@ -152,6 +165,8 @@ func (v *AppView) View(c *ui.Context) {
 
 			ui.Box(c).FillWidth().Grow(1).MinHeight(0).Children(func() {
 				switch v.activeTab {
+				case TabProxies:
+					v.renderProxies(c, st, reduceMotion)
 				case TabSubscriptions:
 					v.renderSubscriptions(c, st, reduceMotion)
 				case TabLogs:

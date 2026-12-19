@@ -132,6 +132,11 @@ func (p *Paths) TempPath(id string) string {
 	return filepath.Join(p.ProfilesDir(), sanitizeID(id)+".tmp.json")
 }
 
+// RuntimeConfigPath returns the temporary runtime config path executed by sing-box.
+func (p *Paths) RuntimeConfigPath(subID string) string {
+	return filepath.Join(p.WorkDir(), "runtime-"+sanitizeID(subID)+".json")
+}
+
 // EnsureDirs creates the portable data, profiles, work, and cores directories.
 func (p *Paths) EnsureDirs() error {
 	for _, dir := range []string{p.dataDir, p.ProfilesDir(), p.WorkDir(), p.CoresDir()} {

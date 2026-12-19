@@ -42,11 +42,23 @@ type CoreDownloadState struct {
 	LastInstalledID string
 }
 
+// ProxyState exposes live or offline proxy groups and delay-test status to the UI.
+type ProxyState struct {
+	Mode         core.ControlMode
+	Offline      bool
+	Groups       []core.ProxyGroup
+	TestingNodes map[string]bool
+	TestingGroup string
+	LastError    string
+	UpdatedAt    time.Time
+}
+
 // UIState is a consistent, immutable snapshot consumed by the UI frame builder.
 type UIState struct {
 	AppState         config.AppState
 	Core             core.Snapshot
 	CoreDownload     CoreDownloadState
+	Proxy            ProxyState
 	ActiveCoreLabel  string
 	ActiveCorePath   string
 	LogSeq           uint64
@@ -90,6 +102,14 @@ type Controller struct {
 	dlState  CoreDownloadState
 	dlCancel context.CancelFunc
 
+	proxyClient        *core.ProxyClient
+	proxyCancel        context.CancelFunc
+	proxyGen           uint64
+	proxyState         ProxyState
+	offlineGroupsDirty bool
+	proxyBaselines     map[string]time.Time
+	proxyBatchNodes    map[string]bool
+
 	logsVisible      atomic.Bool
 	logNotifyPending atomic.Bool
 
@@ -102,14 +122,21 @@ type Controller struct {
 func NewController(store *config.Store, coreMgr *core.Manager, sp *sysproxy.Controller) *Controller {
 	ctx, cancel := context.WithCancel(context.Background())
 	c := &Controller{
-		store:         store,
-		coreMgr:       coreMgr,
-		sysProxy:      sp,
-		releaseClient: core.NewReleaseClient(),
-		rootCtx:       ctx,
-		cancel:        cancel,
-		busySubIDs:    make(map[string]bool),
-		previewDirty:  true,
+		store:              store,
+		coreMgr:            coreMgr,
+		sysProxy:           sp,
+		releaseClient:      core.NewReleaseClient(),
+		rootCtx:            ctx,
+		cancel:             cancel,
+		busySubIDs:         make(map[string]bool),
+		previewDirty:       true,
+		offlineGroupsDirty: true,
+		proxyState: ProxyState{
+			Offline:      true,
+			TestingNodes: make(map[string]bool),
+		},
+		proxyBaselines:  make(map[string]time.Time),
+		proxyBatchNodes: make(map[string]bool),
 		openAtLoginFn: func() bool {
 			return mygo.App.OpenAtLogin()
 		},
@@ -151,6 +178,8 @@ func NewController(store *config.Store, coreMgr *core.Manager, sp *sysproxy.Cont
 			c.scheduleLogInvalidate()
 		},
 		func(err error) {
+			c.detachProxyControl()
+			c.markOfflineGroupsDirty()
 			// Ensure OS system proxy is disabled immediately if sing-box crashes or stops unexpectedly.
 			if enabled, _ := c.sysProxy.Status(); enabled {
 				if disErr := c.sysProxy.Disable(); disErr != nil {
@@ -300,6 +329,7 @@ func (c *Controller) Snapshot() UIState {
 	preview := c.cachedProxyPreview
 	dirty := c.previewDirty
 	dlState := c.dlState
+	offlineDirty := c.offlineGroupsDirty
 	c.mu.Unlock()
 
 	if dirty {
@@ -316,6 +346,38 @@ func (c *Controller) Snapshot() UIState {
 		c.mu.Unlock()
 	}
 
+	if offlineDirty && !c.coreMgr.IsRunning() {
+		var groups []core.ProxyGroup
+		var loadErr string
+		if appState.ActiveSubID != "" {
+			profilePath := c.store.Paths().ProfilePath(appState.ActiveSubID)
+			if _, err := os.Stat(profilePath); err == nil {
+				parsed, perr := core.ParseOfflineProxyGroups(profilePath)
+				if perr != nil {
+					loadErr = perr.Error()
+				} else {
+					groups = parsed
+				}
+			}
+		}
+		c.mu.Lock()
+		if c.offlineGroupsDirty && !c.coreMgr.IsRunning() {
+			c.proxyState = ProxyState{
+				Mode:         core.ControlModeNone,
+				Offline:      true,
+				Groups:       groups,
+				TestingNodes: make(map[string]bool),
+				LastError:    loadErr,
+			}
+			c.offlineGroupsDirty = false
+		}
+		c.mu.Unlock()
+	}
+
+	c.mu.Lock()
+	proxySnap := cloneProxyState(c.proxyState)
+	c.mu.Unlock()
+
 	openAtLogin := false
 	if openLoginFn != nil {
 		openAtLogin = openLoginFn()
@@ -328,6 +390,7 @@ func (c *Controller) Snapshot() UIState {
 		AppState:         appState,
 		Core:             coreSnap,
 		CoreDownload:     dlState,
+		Proxy:            proxySnap,
 		ActiveCoreLabel:  activeCoreLabel,
 		ActiveCorePath:   activeCorePath,
 		LogSeq:           logSeq,
@@ -387,36 +450,101 @@ func (c *Controller) ResolveProxyEndpoint() (sysproxy.Endpoint, error) {
 	return sysproxy.ParseInboundProxyFile(profilePath)
 }
 
-// HandleStartup starts background auto-update scheduling and, if launched at
-// login, silently starts sing-box in the background when a valid config exists.
+// HandleStartup starts background auto-update scheduling and restores the
+// previous running state (sing-box core and system proxy) when LastCoreRunning
+// was true before the app exited.
 func (c *Controller) HandleStartup(openedAtLogin bool) {
+	_ = openedAtLogin
 	c.scheduler.Start(c.rootCtx)
-	if openedAtLogin {
-		go func() {
-			active, ok := c.store.ActiveSubscription()
-			if !ok {
-				return
-			}
-			profilePath := c.store.Paths().ProfilePath(active.ID)
-			if _, err := os.Stat(profilePath); err != nil {
-				return
-			}
-			if err := c.StartCore(); err != nil {
-				c.coreMgr.AppendAppLog("warn", fmt.Sprintf("开机自启拉起 sing-box 失败: %v", err))
-			}
-		}()
+	if !c.store.Snapshot().LastCoreRunning {
+		return
+	}
+	go c.autoStartOnLaunch()
+}
+
+func (c *Controller) autoStartOnLaunch() {
+	snap := c.store.Snapshot()
+	if !snap.LastCoreRunning {
+		return
+	}
+	paths := c.store.Paths()
+	chosen, ok := pickAutoStartSubscription(snap, paths)
+	if !ok {
+		c.coreMgr.AppendAppLog("info", "未找到上次校验通过的可用订阅，跳过自动启动")
+		return
+	}
+	if chosen.ID != snap.ActiveSubID {
+		if err := c.store.SetActive(chosen.ID); err != nil {
+			c.coreMgr.AppendAppLog("warn", fmt.Sprintf("自动切换至可用订阅「%s」失败: %v", chosen.Name, err))
+			return
+		}
+		c.invalidateProxyPreview()
+		c.coreMgr.AppendAppLog("info", fmt.Sprintf("优先订阅不可用，已自动切换至「%s」并尝试启动", chosen.Name))
+	}
+	if err := c.StartCore(); err != nil {
+		c.coreMgr.AppendAppLog("warn", fmt.Sprintf("自动启动 sing-box 失败: %v", err))
+		return
+	}
+	if snap.LastSysProxyEnabled {
+		ep, err := c.ResolveProxyEndpoint()
+		if err != nil {
+			c.coreMgr.AppendAppLog("warn", fmt.Sprintf("恢复系统代理失败（无法解析端口）: %v", err))
+			return
+		}
+		if err := c.sysProxy.Enable(ep); err != nil {
+			c.coreMgr.AppendAppLog("warn", fmt.Sprintf("恢复系统代理失败: %v", err))
+			return
+		}
+		c.coreMgr.AppendAppLog("info", fmt.Sprintf("已自动恢复系统代理: %s", ep.Address()))
+		c.notifyChanged()
 	}
 }
 
-// Shutdown stops background schedulers, restores system proxy, and stops sing-box.
+func pickAutoStartSubscription(snap config.AppState, paths *config.Paths) (config.Subscription, bool) {
+	isUsable := func(s config.Subscription) bool {
+		if !s.HasConfig || s.LastStatus != config.SubStatusOK {
+			return false
+		}
+		info, err := os.Stat(paths.ProfilePath(s.ID))
+		return err == nil && !info.IsDir()
+	}
+	if snap.ActiveSubID != "" {
+		for _, s := range snap.Subscriptions {
+			if s.ID == snap.ActiveSubID && isUsable(s) {
+				return s, true
+			}
+		}
+	}
+	for _, s := range snap.Subscriptions {
+		if isUsable(s) {
+			return s, true
+		}
+	}
+	return config.Subscription{}, false
+}
+
+// Shutdown stops background schedulers, disables the OS system proxy, and stops
+// sing-box without clearing LastCoreRunning/LastSysProxyEnabled so the next
+// launch can restore the previous session.
 func (c *Controller) Shutdown() {
 	c.SetQuitting(true)
 	c.scheduler.Stop()
+	c.detachProxyControl()
 	if enabled, _ := c.sysProxy.Status(); enabled {
 		_ = c.sysProxy.Disable()
 	}
 	_ = c.coreMgr.Stop()
 	c.cancel()
+}
+
+func (c *Controller) prepareRuntimeConfigFor(binPath, profilePath, subID string) (string, core.ControlEndpoint, error) {
+	ver, _ := core.CheckVersion(c.rootCtx, binPath)
+	runtimePath := c.store.Paths().RuntimeConfigPath(subID)
+	ep, err := core.PrepareRuntimeConfig(profilePath, runtimePath, ver)
+	if err != nil {
+		return "", core.ControlEndpoint{}, err
+	}
+	return runtimePath, ep, nil
 }
 
 // StartCore validates and starts sing-box using the active subscription.
@@ -449,16 +577,28 @@ func (c *Controller) StartCore() error {
 		c.setNotice("error", err.Error())
 		return err
 	}
-	if err := c.coreMgr.Start(binPath, profilePath, paths.WorkDir()); err != nil {
+	runtimePath, ep, err := c.prepareRuntimeConfigFor(binPath, profilePath, active.ID)
+	if err != nil {
 		c.setNotice("error", err.Error())
 		return err
 	}
+	if err := c.coreMgr.Start(binPath, runtimePath, paths.WorkDir()); err != nil {
+		c.setNotice("error", err.Error())
+		return err
+	}
+	c.attachProxyControl(ep, profilePath)
+	_ = c.store.SetLastCoreRunning(true)
 	c.setNotice("ok", fmt.Sprintf("sing-box 已启动（%s）", active.Name))
 	return nil
 }
 
-// StopCore disables system proxy (if active) and stops the sing-box child process.
+// StopCore disables system proxy (if active), clears pre-exit auto-start flags,
+// and stops the sing-box child process.
 func (c *Controller) StopCore() error {
+	_ = c.store.SetLastCoreRunning(false)
+	_ = c.store.SetLastSysProxyEnabled(false)
+	c.detachProxyControl()
+	c.markOfflineGroupsDirty()
 	if enabled, _ := c.sysProxy.Status(); enabled {
 		if err := c.sysProxy.Disable(); err != nil {
 			c.coreMgr.AppendAppLog("warn", fmt.Sprintf("停止内核前关闭系统代理失败: %v", err))
@@ -495,8 +635,10 @@ func (c *Controller) ReloadCore() error {
 		c.setNotice("error", err.Error())
 		return err
 	}
-	if err := c.coreMgr.Reload(binPath, profilePath, backupPath, paths.WorkDir()); err != nil {
+	if err := c.reloadWithRuntimeConfig(binPath, active.ID, profilePath, backupPath); err != nil {
 		if !c.coreMgr.IsRunning() {
+			c.detachProxyControl()
+			c.markOfflineGroupsDirty()
 			_ = c.sysProxy.Disable()
 		}
 		c.setNotice("error", err.Error())
@@ -514,15 +656,50 @@ func (c *Controller) reloadProfileLockedSafe(profilePath, backupPath string) err
 	if err != nil {
 		return err
 	}
-	err = c.coreMgr.Reload(binPath, profilePath, backupPath, paths.WorkDir())
+	err = c.reloadWithRuntimeConfig(binPath, snap.ActiveSubID, profilePath, backupPath)
 	if err != nil {
 		if !c.coreMgr.IsRunning() {
+			c.detachProxyControl()
+			c.markOfflineGroupsDirty()
 			_ = c.sysProxy.Disable()
 		}
 		return err
 	}
 	c.syncSystemProxyIfEnabled()
 	return nil
+}
+
+func (c *Controller) reloadWithRuntimeConfig(binPath, subID, profilePath, backupPath string) error {
+	workDir := c.store.Paths().WorkDir()
+	runtimePath, ep, prepErr := c.prepareRuntimeConfigFor(binPath, profilePath, subID)
+	if prepErr != nil {
+		return prepErr
+	}
+	if err := c.coreMgr.Reload(binPath, runtimePath, "", workDir); err == nil {
+		c.attachProxyControl(ep, profilePath)
+		return nil
+	} else {
+		if backupPath == "" {
+			return err
+		}
+		bakData, readErr := os.ReadFile(backupPath)
+		if readErr != nil || len(strings.TrimSpace(string(bakData))) == 0 {
+			return err
+		}
+		c.coreMgr.AppendAppLog("warn", fmt.Sprintf("新配置启动失败，正在回滚至上一可用配置: %v", err))
+		if writeErr := config.AtomicWriteFile(profilePath, bakData, 0o600); writeErr != nil {
+			return &core.RollbackError{Cause: err, RollbackErr: writeErr}
+		}
+		rbRuntime, rbEp, rbPrepErr := c.prepareRuntimeConfigFor(binPath, profilePath, subID)
+		if rbPrepErr != nil {
+			return &core.RollbackError{Cause: err, RollbackErr: rbPrepErr}
+		}
+		if rbStartErr := c.coreMgr.Reload(binPath, rbRuntime, "", workDir); rbStartErr != nil {
+			return &core.RollbackError{Cause: err, RollbackErr: rbStartErr}
+		}
+		c.attachProxyControl(rbEp, profilePath)
+		return &core.RollbackError{Cause: err}
+	}
 }
 
 // SwitchSubscription activates subID and reloads sing-box if currently running.
@@ -582,20 +759,33 @@ func (c *Controller) SwitchSubscription(subID string) error {
 	if prevActiveID != "" {
 		prevProfile = paths.ProfilePath(prevActiveID)
 	}
-	if err := c.coreMgr.Start(binPath, profilePath, paths.WorkDir()); err != nil {
+	runtimePath, ep, prepErr := c.prepareRuntimeConfigFor(binPath, profilePath, subID)
+	if prepErr != nil {
+		_ = c.store.SetActive(prevActiveID)
+		c.invalidateProxyPreview()
+		c.setNotice("error", prepErr.Error())
+		return prepErr
+	}
+	if err := c.coreMgr.Start(binPath, runtimePath, paths.WorkDir()); err != nil {
 		if prevProfile != "" {
-			if rbErr := c.coreMgr.Start(binPath, prevProfile, paths.WorkDir()); rbErr == nil {
-				_ = c.store.SetActive(prevActiveID)
-				c.invalidateProxyPreview()
-				c.setNotice("error", fmt.Sprintf("新订阅启动失败，已回滚至原订阅: %v", err))
-				return err
+			if rbRuntime, rbEp, rbPrepErr := c.prepareRuntimeConfigFor(binPath, prevProfile, prevActiveID); rbPrepErr == nil {
+				if rbErr := c.coreMgr.Start(binPath, rbRuntime, paths.WorkDir()); rbErr == nil {
+					_ = c.store.SetActive(prevActiveID)
+					c.invalidateProxyPreview()
+					c.attachProxyControl(rbEp, prevProfile)
+					c.setNotice("error", fmt.Sprintf("新订阅启动失败，已回滚至原订阅: %v", err))
+					return err
+				}
 			}
 		}
+		c.detachProxyControl()
+		c.markOfflineGroupsDirty()
 		_ = c.sysProxy.Disable()
 		c.setNotice("error", fmt.Sprintf("切换订阅后启动失败: %v", err))
 		return err
 	}
 
+	c.attachProxyControl(ep, profilePath)
 	c.syncSystemProxyIfEnabled()
 	c.setNotice("ok", fmt.Sprintf("已切换并重载「%s」", target.Name))
 	return nil
@@ -679,6 +869,7 @@ func (c *Controller) ToggleSystemProxy() error {
 			c.setNotice("error", err.Error())
 			return err
 		}
+		_ = c.store.SetLastSysProxyEnabled(false)
 		c.coreMgr.AppendAppLog("info", "已关闭系统代理")
 		c.setNotice("info", "已关闭系统代理")
 		return nil
@@ -705,6 +896,7 @@ func (c *Controller) ToggleSystemProxy() error {
 		c.setNotice("error", err.Error())
 		return err
 	}
+	_ = c.store.SetLastSysProxyEnabled(true)
 	c.coreMgr.AppendAppLog("info", fmt.Sprintf("已开启系统代理: %s (%s)", ep.Address(), ep.Type))
 	c.setNotice("ok", fmt.Sprintf("系统代理已开启: %s", ep.Address()))
 	return nil
@@ -1076,13 +1268,29 @@ func (c *Controller) SwitchCore(coreID string) error {
 	}
 
 	prevBin := c.coreMgr.Snapshot().BinaryPath
-	if err := c.coreMgr.ReloadBinary(targetBin, prevBin, profilePath, paths.WorkDir()); err != nil {
+	newRuntime, newEp, prepErr := c.prepareRuntimeConfigFor(targetBin, profilePath, snap.ActiveSubID)
+	if prepErr != nil {
+		c.setNotice("error", prepErr.Error())
+		return prepErr
+	}
+	if err := c.coreMgr.Reload(targetBin, newRuntime, "", paths.WorkDir()); err != nil {
+		rolledBack := false
+		if prevBin != "" && filepath.Clean(prevBin) != filepath.Clean(targetBin) {
+			c.coreMgr.AppendAppLog("warn", fmt.Sprintf("切换内核启动失败，正在回滚至上一内核: %v", err))
+			if rbRuntime, rbEp, rbPrepErr := c.prepareRuntimeConfigFor(prevBin, profilePath, snap.ActiveSubID); rbPrepErr == nil {
+				if rbErr := c.coreMgr.Reload(prevBin, rbRuntime, "", paths.WorkDir()); rbErr == nil {
+					rolledBack = true
+					c.attachProxyControl(rbEp, profilePath)
+				}
+			}
+		}
 		if !c.coreMgr.IsRunning() {
+			c.detachProxyControl()
+			c.markOfflineGroupsDirty()
 			_ = c.sysProxy.Disable()
 		}
-		var rbErr *core.RollbackError
-		if errors.As(err, &rbErr) && rbErr.RollbackErr == nil {
-			msg := fmt.Sprintf("切换至「%s」启动失败，已自动回滚至原内核: %v", targetLabel, rbErr.Cause)
+		if rolledBack {
+			msg := fmt.Sprintf("切换至「%s」启动失败，已自动回滚至原内核: %v", targetLabel, err)
 			c.coreMgr.AppendAppLog("error", msg)
 			c.setNotice("error", msg)
 		} else {
@@ -1093,6 +1301,7 @@ func (c *Controller) SwitchCore(coreID string) error {
 		return err
 	}
 
+	c.attachProxyControl(newEp, profilePath)
 	if err := c.store.SetActiveCore(coreID); err != nil {
 		c.setNotice("error", err.Error())
 		return err
@@ -1303,7 +1512,508 @@ func (c *Controller) setNotice(level, msg string) {
 func (c *Controller) invalidateProxyPreview() {
 	c.mu.Lock()
 	c.previewDirty = true
+	c.offlineGroupsDirty = true
 	c.mu.Unlock()
+}
+
+func (c *Controller) markOfflineGroupsDirty() {
+	c.mu.Lock()
+	c.offlineGroupsDirty = true
+	c.mu.Unlock()
+}
+
+func (c *Controller) detachProxyControl() {
+	c.mu.Lock()
+	cancel := c.proxyCancel
+	client := c.proxyClient
+	c.proxyCancel = nil
+	c.proxyClient = nil
+	c.proxyGen++
+	c.proxyBaselines = make(map[string]time.Time)
+	c.proxyBatchNodes = make(map[string]bool)
+	c.proxyState.Mode = core.ControlModeNone
+	c.proxyState.Offline = true
+	c.proxyState.TestingGroup = ""
+	c.proxyState.TestingNodes = make(map[string]bool)
+	c.proxyState.LastError = ""
+	c.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	if client != nil {
+		client.Close()
+	}
+}
+
+func (c *Controller) attachProxyControl(ep core.ControlEndpoint, profilePath string) {
+	c.detachProxyControl()
+	if ep.Mode == core.ControlModeNone || ep.Addr == "" {
+		return
+	}
+
+	seedGroups, _ := core.ParseOfflineProxyGroups(profilePath)
+	ctx, cancel := context.WithCancel(c.rootCtx)
+	client := core.NewProxyClient(ep)
+
+	c.mu.Lock()
+	c.proxyGen++
+	gen := c.proxyGen
+	c.proxyClient = client
+	c.proxyCancel = cancel
+	c.offlineGroupsDirty = false
+	c.proxyBaselines = make(map[string]time.Time)
+	c.proxyBatchNodes = make(map[string]bool)
+	c.proxyState = ProxyState{
+		Mode:         ep.Mode,
+		Offline:      false,
+		Groups:       seedGroups,
+		TestingNodes: make(map[string]bool),
+		UpdatedAt:    time.Now(),
+	}
+	c.mu.Unlock()
+	c.notifyChanged()
+
+	switch ep.Mode {
+	case core.ControlModeSingBoxAPI:
+		go c.runNativeGroupStream(ctx, gen, client)
+	case core.ControlModeClashAPI:
+		go c.runInitialClashFetch(ctx, gen, client)
+	}
+}
+
+func (c *Controller) runNativeGroupStream(ctx context.Context, gen uint64, client *core.ProxyClient) {
+	backoff := 300 * time.Millisecond
+	started := time.Now()
+	for ctx.Err() == nil {
+		err := client.SubscribeGroups(ctx, func(groups []core.ProxyGroup) {
+			backoff = 300 * time.Millisecond
+			c.applyLiveGroups(gen, groups)
+		})
+		if ctx.Err() != nil {
+			return
+		}
+		if err != nil && time.Since(started) > 2*time.Second {
+			c.mu.Lock()
+			if gen == c.proxyGen {
+				c.proxyState.LastError = err.Error()
+			}
+			c.mu.Unlock()
+			c.notifyChanged()
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(backoff):
+		}
+		if backoff < 3*time.Second {
+			backoff *= 2
+			if backoff > 3*time.Second {
+				backoff = 3 * time.Second
+			}
+		}
+	}
+}
+
+func (c *Controller) runInitialClashFetch(ctx context.Context, gen uint64, client *core.ProxyClient) {
+	var lastErr error
+	for attempt := 0; attempt < 6 && ctx.Err() == nil; attempt++ {
+		groups, err := client.FetchClashGroups(ctx)
+		if err == nil {
+			c.applyLiveGroups(gen, groups)
+			return
+		}
+		lastErr = err
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(300 * time.Millisecond):
+		}
+	}
+	if ctx.Err() != nil || lastErr == nil {
+		return
+	}
+	c.mu.Lock()
+	if gen == c.proxyGen {
+		c.proxyState.LastError = lastErr.Error()
+	}
+	c.mu.Unlock()
+	c.notifyChanged()
+}
+
+func (c *Controller) applyLiveGroups(gen uint64, groups []core.ProxyGroup) {
+	c.mu.Lock()
+	if gen != c.proxyGen {
+		c.mu.Unlock()
+		return
+	}
+	// Clear native API spinners when urlTestTime advances for a tested node.
+	if len(c.proxyBaselines) > 0 {
+		for _, g := range groups {
+			for _, item := range g.Items {
+				base, waiting := c.proxyBaselines[item.Tag]
+				if !waiting {
+					continue
+				}
+				if !item.DelayTime.IsZero() && item.DelayTime.After(base) {
+					delete(c.proxyBaselines, item.Tag)
+					delete(c.proxyState.TestingNodes, item.Tag)
+					delete(c.proxyBatchNodes, item.Tag)
+				}
+			}
+		}
+		if c.proxyState.TestingGroup != "" && len(c.proxyBatchNodes) == 0 {
+			c.proxyState.TestingGroup = ""
+		}
+	}
+	c.proxyState.Groups = cloneProxyGroups(groups)
+	c.proxyState.Offline = false
+	c.proxyState.LastError = ""
+	c.proxyState.UpdatedAt = time.Now()
+	c.mu.Unlock()
+	c.notifyChanged()
+}
+
+// RefreshProxies reloads proxy groups from the active backend or disk preview.
+func (c *Controller) RefreshProxies() error {
+	if !c.coreMgr.IsRunning() {
+		c.markOfflineGroupsDirty()
+		c.notifyChanged()
+		return nil
+	}
+	c.mu.Lock()
+	client := c.proxyClient
+	gen := c.proxyGen
+	c.mu.Unlock()
+	if client == nil {
+		return errors.New("控制 API 尚未就绪")
+	}
+	ep := client.Endpoint()
+	if ep.Mode == core.ControlModeClashAPI {
+		groups, err := client.FetchClashGroups(c.rootCtx)
+		if err != nil {
+			c.mu.Lock()
+			if gen == c.proxyGen {
+				c.proxyState.LastError = err.Error()
+			}
+			c.mu.Unlock()
+			c.setNotice("error", err.Error())
+			return err
+		}
+		c.applyLiveGroups(gen, groups)
+		return nil
+	}
+	c.notifyChanged()
+	return nil
+}
+
+// SelectProxyOutbound switches the active member of a selector group with optimistic UI feedback.
+func (c *Controller) SelectProxyOutbound(groupTag, outboundTag string) error {
+	if !c.coreMgr.IsRunning() {
+		err := errors.New("内核未运行，无法切换节点")
+		c.setNotice("warn", err.Error())
+		return err
+	}
+	c.mu.Lock()
+	client := c.proxyClient
+	gen := c.proxyGen
+	prevSelected := ""
+	found := false
+	for i := range c.proxyState.Groups {
+		if c.proxyState.Groups[i].Tag == groupTag {
+			prevSelected = c.proxyState.Groups[i].Selected
+			c.proxyState.Groups[i].Selected = outboundTag
+			found = true
+			break
+		}
+	}
+	c.mu.Unlock()
+	if client == nil {
+		err := errors.New("控制 API 尚未就绪")
+		c.setNotice("warn", err.Error())
+		return err
+	}
+	if found {
+		c.notifyChanged()
+	}
+
+	if err := client.SelectOutbound(c.rootCtx, groupTag, outboundTag); err != nil {
+		if found {
+			c.mu.Lock()
+			if gen == c.proxyGen {
+				for i := range c.proxyState.Groups {
+					if c.proxyState.Groups[i].Tag == groupTag {
+						c.proxyState.Groups[i].Selected = prevSelected
+						break
+					}
+				}
+				c.proxyState.LastError = err.Error()
+			}
+			c.mu.Unlock()
+		}
+		c.setNotice("error", fmt.Sprintf("切换节点失败: %v", err))
+		return err
+	}
+	c.setNotice("ok", fmt.Sprintf("已切换「%s」→ %s", groupTag, outboundTag))
+	return nil
+}
+
+// TestProxyNodeDelay tests latency for a single node/member tag.
+func (c *Controller) TestProxyNodeDelay(nodeTag string) {
+	if !c.coreMgr.IsRunning() || strings.TrimSpace(nodeTag) == "" {
+		return
+	}
+	st := c.store.Snapshot().Settings
+	testURL := st.DelayTestURL
+	if testURL == "" {
+		testURL = config.DefaultDelayTestURL
+	}
+	timeoutMs := st.DelayTestTimeoutMs
+	if timeoutMs <= 0 {
+		timeoutMs = config.DefaultDelayTestTimeout
+	}
+
+	c.mu.Lock()
+	client := c.proxyClient
+	gen := c.proxyGen
+	if client == nil {
+		c.mu.Unlock()
+		return
+	}
+	if c.proxyState.TestingNodes == nil {
+		c.proxyState.TestingNodes = make(map[string]bool)
+	}
+	c.proxyState.TestingNodes[nodeTag] = true
+	baseTime := latestDelayTimeForLocked(c.proxyState.Groups, nodeTag)
+	if client.Endpoint().Mode == core.ControlModeSingBoxAPI {
+		c.proxyBaselines[nodeTag] = baseTime
+	}
+	c.mu.Unlock()
+	c.notifyChanged()
+
+	ep := client.Endpoint()
+	go func() {
+		if ep.Mode == core.ControlModeSingBoxAPI {
+			err := client.TriggerNativeURLTest(c.rootCtx, nodeTag)
+			if err != nil {
+				c.finishNativeDelayBatch(gen, "", []string{nodeTag}, true, err.Error())
+				return
+			}
+			wait := time.Duration(timeoutMs+2500) * time.Millisecond
+			if wait < 7*time.Second {
+				wait = 7 * time.Second
+			}
+			time.AfterFunc(wait, func() {
+				c.finishNativeDelayBatch(gen, "", []string{nodeTag}, true, "")
+			})
+			return
+		}
+
+		delay, err := client.TestClashNodeDelay(c.rootCtx, nodeTag, testURL, timeoutMs)
+		if err != nil {
+			delay = -1
+		}
+		c.mu.Lock()
+		if gen == c.proxyGen {
+			delete(c.proxyState.TestingNodes, nodeTag)
+			applyNodeDelayToGroupsLocked(c.proxyState.Groups, nodeTag, delay, time.Now())
+		}
+		c.mu.Unlock()
+		c.notifyChanged()
+	}()
+}
+
+// TestProxyGroupDelay tests latency for all member nodes in groupTag.
+func (c *Controller) TestProxyGroupDelay(groupTag string) {
+	if !c.coreMgr.IsRunning() || strings.TrimSpace(groupTag) == "" {
+		return
+	}
+	st := c.store.Snapshot().Settings
+	testURL := st.DelayTestURL
+	if testURL == "" {
+		testURL = config.DefaultDelayTestURL
+	}
+	timeoutMs := st.DelayTestTimeoutMs
+	if timeoutMs <= 0 {
+		timeoutMs = config.DefaultDelayTestTimeout
+	}
+
+	c.mu.Lock()
+	client := c.proxyClient
+	gen := c.proxyGen
+	if client == nil {
+		c.mu.Unlock()
+		return
+	}
+	var tags []string
+	seen := make(map[string]struct{})
+	for _, g := range c.proxyState.Groups {
+		if g.Tag != groupTag {
+			continue
+		}
+		for _, item := range g.Items {
+			if _, dup := seen[item.Tag]; dup {
+				continue
+			}
+			seen[item.Tag] = struct{}{}
+			tags = append(tags, item.Tag)
+		}
+		break
+	}
+	if len(tags) == 0 {
+		c.mu.Unlock()
+		return
+	}
+	if c.proxyState.TestingNodes == nil {
+		c.proxyState.TestingNodes = make(map[string]bool)
+	}
+	c.proxyState.TestingGroup = groupTag
+	c.proxyBatchNodes = make(map[string]bool, len(tags))
+	isNative := client.Endpoint().Mode == core.ControlModeSingBoxAPI
+	for _, tag := range tags {
+		c.proxyState.TestingNodes[tag] = true
+		c.proxyBatchNodes[tag] = true
+		if isNative {
+			c.proxyBaselines[tag] = latestDelayTimeForLocked(c.proxyState.Groups, tag)
+		}
+	}
+	c.mu.Unlock()
+	c.notifyChanged()
+
+	ep := client.Endpoint()
+	go func() {
+		if ep.Mode == core.ControlModeSingBoxAPI {
+			err := client.TriggerNativeURLTest(c.rootCtx, groupTag)
+			if err != nil {
+				c.finishNativeDelayBatch(gen, groupTag, tags, true, err.Error())
+				return
+			}
+			wait := time.Duration(timeoutMs+4000) * time.Millisecond
+			if wait < 10*time.Second {
+				wait = 10 * time.Second
+			}
+			time.AfterFunc(wait, func() {
+				c.finishNativeDelayBatch(gen, groupTag, tags, true, "")
+			})
+			return
+		}
+
+		client.TestClashGroupDelays(c.rootCtx, tags, testURL, timeoutMs, func(tag string, delayMs int, err error) {
+			if err != nil {
+				delayMs = -1
+			}
+			c.mu.Lock()
+			if gen == c.proxyGen {
+				delete(c.proxyState.TestingNodes, tag)
+				delete(c.proxyBatchNodes, tag)
+				applyNodeDelayToGroupsLocked(c.proxyState.Groups, tag, delayMs, time.Now())
+			}
+			c.mu.Unlock()
+			c.notifyChanged()
+		})
+		c.mu.Lock()
+		if gen == c.proxyGen {
+			for _, tag := range tags {
+				delete(c.proxyState.TestingNodes, tag)
+				delete(c.proxyBatchNodes, tag)
+			}
+			if c.proxyState.TestingGroup == groupTag {
+				c.proxyState.TestingGroup = ""
+			}
+		}
+		c.mu.Unlock()
+		c.notifyChanged()
+	}()
+}
+
+func (c *Controller) finishNativeDelayBatch(gen uint64, groupTag string, tags []string, markTimeout bool, errMsg string) {
+	changed := false
+	c.mu.Lock()
+	if gen == c.proxyGen {
+		for _, tag := range tags {
+			_, stillWaiting := c.proxyBaselines[tag]
+			if stillWaiting {
+				delete(c.proxyBaselines, tag)
+				delete(c.proxyState.TestingNodes, tag)
+				delete(c.proxyBatchNodes, tag)
+				if markTimeout {
+					applyNodeDelayToGroupsLocked(c.proxyState.Groups, tag, -1, time.Time{})
+				}
+				changed = true
+			}
+		}
+		if groupTag != "" && c.proxyState.TestingGroup == groupTag {
+			c.proxyState.TestingGroup = ""
+			changed = true
+		}
+		if errMsg != "" {
+			c.proxyState.LastError = errMsg
+			changed = true
+		}
+	}
+	c.mu.Unlock()
+	if changed {
+		if errMsg != "" {
+			c.setNotice("error", fmt.Sprintf("测速失败: %s", errMsg))
+		} else {
+			c.notifyChanged()
+		}
+	}
+}
+
+func latestDelayTimeForLocked(groups []core.ProxyGroup, tag string) time.Time {
+	var best time.Time
+	for _, g := range groups {
+		for _, item := range g.Items {
+			if item.Tag == tag && item.DelayTime.After(best) {
+				best = item.DelayTime
+			}
+		}
+	}
+	return best
+}
+
+func applyNodeDelayToGroupsLocked(groups []core.ProxyGroup, tag string, delayMs int, ts time.Time) {
+	for i := range groups {
+		for j := range groups[i].Items {
+			if groups[i].Items[j].Tag == tag {
+				groups[i].Items[j].DelayMs = delayMs
+				if !ts.IsZero() {
+					groups[i].Items[j].DelayTime = ts
+				}
+			}
+		}
+	}
+}
+
+func cloneProxyState(src ProxyState) ProxyState {
+	dst := ProxyState{
+		Mode:         src.Mode,
+		Offline:      src.Offline,
+		Groups:       cloneProxyGroups(src.Groups),
+		TestingGroup: src.TestingGroup,
+		LastError:    src.LastError,
+		UpdatedAt:    src.UpdatedAt,
+		TestingNodes: make(map[string]bool, len(src.TestingNodes)),
+	}
+	for k, v := range src.TestingNodes {
+		dst.TestingNodes[k] = v
+	}
+	return dst
+}
+
+func cloneProxyGroups(src []core.ProxyGroup) []core.ProxyGroup {
+	if len(src) == 0 {
+		return nil
+	}
+	dst := make([]core.ProxyGroup, len(src))
+	for i, g := range src {
+		dst[i] = g
+		if len(g.Items) > 0 {
+			dst[i].Items = make([]core.ProxyItem, len(g.Items))
+			copy(dst[i].Items, g.Items)
+		}
+	}
+	return dst
 }
 
 func (c *Controller) scheduleLogInvalidate() {

@@ -55,3 +55,15 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
+
+---
+
+## Twemoji Mozilla (`mozilla/twemoji-colr` v0.7.0)
+When built for Windows and Linux after running `go run ./cmd/genassets -fonts-only`,
+BoxArchive embeds `Twemoji.Mozilla.ttf` (`v0.7.0`, COLR v0/CPAL v0) to provide
+country flag and color emoji rendering where the OS emoji font lacks flag glyphs:
+
+- Source: https://github.com/mozilla/twemoji-colr/releases/tag/v0.7.0
+- Font build tooling & packaging: Apache License, Version 2.0
+- Twemoji emoji artwork: Creative Commons Attribution 4.0 International (CC-BY 4.0),
+  Copyright (c) Twitter, Inc. and other contributors (https://github.com/twitter/twemoji)
