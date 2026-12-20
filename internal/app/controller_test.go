@@ -1,6 +1,7 @@
 package app
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -206,4 +207,143 @@ func TestHandleStartupAutoStartFallbackAndSysProxyRestore(t *testing.T) {
 			t.Fatalf("expected system proxy restored on 17890, got on=%v ep=%+v", on, ep)
 		}
 	})
+}
+
+func TestOverrideMixedPortPreprocessReloadAndDownloadPrefsNoop(t *testing.T) {
+	_, paths, store := setupFakeEnv(t)
+	sub, err := store.UpsertSubscription(config.Subscription{
+		Name: "OverrideSub",
+		URL:  "https://example.com/override.json",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeValidProfile(t, paths, sub.ID)
+	rawOrig, _ := os.ReadFile(paths.ProfilePath(sub.ID))
+	if err := os.WriteFile(paths.RawProfilePath(sub.ID), rawOrig, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_ = store.MutateSubscription(sub.ID, func(s *config.Subscription) {
+		s.HasConfig = true
+		s.LastStatus = config.SubStatusOK
+	})
+
+	mgr := core.NewManager(core.WithHealthWindow(80 * time.Millisecond))
+	ctrl := NewController(store, mgr, sysproxy.NewController())
+	ctrl.SetAutostartHooks(func() bool { return false }, func(bool) error { return nil })
+	defer ctrl.Shutdown()
+
+	// 1. UpdateCoreDownloadPrefs is a no-op when values are unchanged.
+	beforeNotice := ctrl.Snapshot().Notice.ID
+	cur := store.Snapshot().Settings
+	if err := ctrl.UpdateCoreDownloadPrefs(cur.CoreProxyMode, cur.GitHubMirrorURL, cur.CoreIncludePreRelease); err != nil {
+		t.Fatalf("noop UpdateCoreDownloadPrefs: %v", err)
+	}
+	if afterNotice := ctrl.Snapshot().Notice.ID; afterNotice != beforeNotice {
+		t.Fatalf("expected no notice on unchanged prefs, before=%d after=%d", beforeNotice, afterNotice)
+	}
+
+	// 2. ResolveProxyEndpoint honors OverrideMixedPort (always 127.0.0.1 even with AllowLAN), while SysProxyManual wins.
+	st := store.Snapshot().Settings
+	st.OverrideMixedPort = true
+	st.MixedListenPort = 18888
+	st.MixedAllowLAN = true
+	if err := store.UpdateSettings(st); err != nil {
+		t.Fatal(err)
+	}
+	ep, err := ctrl.ResolveProxyEndpoint()
+	if err != nil || ep.Host != "127.0.0.1" || ep.Port != 18888 {
+		t.Fatalf("ResolveProxyEndpoint(override) = (%+v, %v), want 127.0.0.1:18888", ep, err)
+	}
+	st.SysProxyManual = true
+	st.SysProxyHost = "127.0.0.1"
+	st.SysProxyPort = 19999
+	if err := store.UpdateSettings(st); err != nil {
+		t.Fatal(err)
+	}
+	epManual, err := ctrl.ResolveProxyEndpoint()
+	if err != nil || epManual.Port != 19999 {
+		t.Fatalf("expected SysProxyManual to win over OverrideMixedPort, got (%+v, %v)", epManual, err)
+	}
+
+	// Disable manual override and start core + sysproxy.
+	st.SysProxyManual = false
+	st.OverrideMixedPort = false
+	if err := store.UpdateSettings(st); err != nil {
+		t.Fatal(err)
+	}
+	if err := ctrl.ToggleSystemProxy(); err != nil {
+		t.Fatalf("ToggleSystemProxy: %v", err)
+	}
+
+	// 3. Saving OverrideMixedPort while running triggers smooth reload & updates runtime json + sysproxy.
+	st = store.Snapshot().Settings
+	st.OverrideMixedPort = true
+	st.MixedListenPort = 18999
+	st.MixedAllowLAN = true
+	if err := ctrl.SaveSettings(st); err != nil {
+		t.Fatalf("SaveSettings(mixed override): %v", err)
+	}
+	rtPath := paths.RuntimeConfigPath(sub.ID)
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if data, err := os.ReadFile(rtPath); err == nil {
+			var m map[string]any
+			if json.Unmarshal(data, &m) == nil {
+				if inbs, ok := m["inbounds"].([]any); ok && len(inbs) > 0 {
+					in0 := inbs[0].(map[string]any)
+					if in0["listen_port"] == float64(18999) && in0["listen"] == "0.0.0.0" {
+						if on, spEp := ctrl.sysProxy.Status(); on && spEp.Port == 18999 {
+							break
+						}
+					}
+				}
+			}
+		}
+		time.Sleep(30 * time.Millisecond)
+	}
+	data, _ := os.ReadFile(rtPath)
+	var rt map[string]any
+	_ = json.Unmarshal(data, &rt)
+	in0 := rt["inbounds"].([]any)[0].(map[string]any)
+	if in0["listen_port"] != float64(18999) || in0["listen"] != "0.0.0.0" {
+		t.Fatalf("expected runtime mixed inbound overridden to 0.0.0.0:18999, got %+v", in0)
+	}
+	if on, spEp := ctrl.sysProxy.Status(); !on || spEp.Port != 18999 {
+		t.Fatalf("expected sysproxy synced to 18999, got on=%v ep=%+v", on, spEp)
+	}
+
+	// 4. Saving valid PreprocessCmd reprocesses from .raw and reloads cleanly; failing one preserves profile & running core.
+	st = store.Snapshot().Settings
+	st.PreprocessCmd = `cat >/dev/null; printf '{"inbounds":[{"type":"mixed","listen":"127.0.0.1","listen_port":17890}],"outbounds":[{"type":"direct","tag":"Direct"}],"pp_ok":true}'`
+	if err := ctrl.SaveSettings(st); err != nil {
+		t.Fatalf("SaveSettings(valid preprocess): %v", err)
+	}
+	deadline = time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		pData, _ := os.ReadFile(paths.ProfilePath(sub.ID))
+		if len(pData) > 0 && string(pData) != string(rawOrig) {
+			break
+		}
+		time.Sleep(30 * time.Millisecond)
+	}
+	profGood, _ := os.ReadFile(paths.ProfilePath(sub.ID))
+	var profMap map[string]any
+	if err := json.Unmarshal(profGood, &profMap); err != nil || profMap["pp_ok"] != true {
+		t.Fatalf("expected preprocessed profile committed, got %s", string(profGood))
+	}
+
+	st = store.Snapshot().Settings
+	st.PreprocessCmd = "echo bad-pp >&2; exit 2"
+	if err := ctrl.SaveSettings(st); err != nil {
+		t.Fatalf("SaveSettings(bad preprocess): %v", err)
+	}
+	time.Sleep(250 * time.Millisecond)
+	profAfterBad, _ := os.ReadFile(paths.ProfilePath(sub.ID))
+	if string(profAfterBad) != string(profGood) {
+		t.Fatalf("expected previous profile preserved after failing preprocess, got %s", string(profAfterBad))
+	}
+	if !mgr.IsRunning() {
+		t.Fatal("expected core still running after failing preprocess")
+	}
 }

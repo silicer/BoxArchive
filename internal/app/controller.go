@@ -5,6 +5,7 @@ package app
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -425,8 +426,10 @@ func describeActiveCore(st config.AppState, coreSnap core.Snapshot, paths *confi
 	return "自动查找 (程序目录 / PATH)", coreSnap.BinaryPath
 }
 
-// ResolveProxyEndpoint computes the active system proxy endpoint either from
-// manual Settings override or by parsing the active subscription's inbounds.
+// ResolveProxyEndpoint computes the active system proxy endpoint in priority order:
+// 1. manual system proxy override
+// 2. runtime mixed inbound port override (always connects via 127.0.0.1 even when Allow LAN is on)
+// 3. parsing the active subscription's inbounds.
 func (c *Controller) ResolveProxyEndpoint() (sysproxy.Endpoint, error) {
 	snap := c.store.Snapshot()
 	if snap.Settings.SysProxyManual {
@@ -436,6 +439,16 @@ func (c *Controller) ResolveProxyEndpoint() (sysproxy.Endpoint, error) {
 		return sysproxy.Endpoint{
 			Host: snap.Settings.SysProxyHost,
 			Port: snap.Settings.SysProxyPort,
+			Type: "mixed",
+		}, nil
+	}
+	if snap.Settings.OverrideMixedPort {
+		if err := config.ValidateSettingsInput(snap.Settings); err != nil {
+			return sysproxy.Endpoint{}, err
+		}
+		return sysproxy.Endpoint{
+			Host: "127.0.0.1",
+			Port: snap.Settings.MixedListenPort,
 			Type: "mixed",
 		}, nil
 	}
@@ -539,10 +552,20 @@ func (c *Controller) Shutdown() {
 
 func (c *Controller) prepareRuntimeConfigFor(binPath, profilePath, subID string) (string, core.ControlEndpoint, error) {
 	ver, _ := core.CheckVersion(c.rootCtx, binPath)
+	st := c.store.Snapshot().Settings
 	runtimePath := c.store.Paths().RuntimeConfigPath(subID)
-	ep, err := core.PrepareRuntimeConfig(profilePath, runtimePath, ver)
+	ep, err := core.PrepareRuntimeConfigWithOptions(profilePath, runtimePath, ver, core.RuntimeOptions{
+		OverrideMixedPort: st.OverrideMixedPort,
+		MixedListenPort:   st.MixedListenPort,
+		MixedAllowLAN:     st.MixedAllowLAN,
+	})
 	if err != nil {
 		return "", core.ControlEndpoint{}, err
+	}
+	if st.OverrideMixedPort {
+		if err := core.ValidateConfig(c.rootCtx, binPath, runtimePath); err != nil {
+			return "", core.ControlEndpoint{}, err
+		}
 	}
 	return runtimePath, ep, nil
 }
@@ -1045,13 +1068,26 @@ func (c *Controller) ImportLocalCore(rawPath, customName string) (config.Managed
 	return saved, nil
 }
 
-// UpdateCoreDownloadPrefs persists download proxy mode, mirror URL, and pre-release toggle.
+// UpdateCoreDownloadPrefs persists download proxy mode, mirror URL, and pre-release toggle
+// only when at least one value actually changed.
 func (c *Controller) UpdateCoreDownloadPrefs(proxyMode, mirrorURL string, includePre bool) error {
+	trimmedMirror := strings.TrimSpace(mirrorURL)
+	if strings.TrimSpace(proxyMode) == "" {
+		proxyMode = config.CoreProxyInherit
+	}
 	st := c.store.Snapshot().Settings
+	if st.CoreProxyMode == proxyMode && st.GitHubMirrorURL == trimmedMirror && st.CoreIncludePreRelease == includePre {
+		return nil
+	}
 	st.CoreProxyMode = proxyMode
-	st.GitHubMirrorURL = strings.TrimSpace(mirrorURL)
+	st.GitHubMirrorURL = trimmedMirror
 	st.CoreIncludePreRelease = includePre
-	return c.SaveSettings(st)
+	if err := c.store.UpdateSettings(st); err != nil {
+		c.setNotice("error", err.Error())
+		return err
+	}
+	c.setNotice("ok", "内核下载偏好已保存")
+	return nil
 }
 
 func (c *Controller) resolveCoreProxyURL(mode string) (string, error) {
@@ -1358,18 +1394,125 @@ func (c *Controller) DeleteCore(coreID string) error {
 	return nil
 }
 
+// ReprocessSubscription re-runs preprocessing on cached raw data for subID without re-fetching.
+func (c *Controller) ReprocessSubscription(subID string) sub.UpdateResult {
+	c.setSubBusy(subID, true)
+	defer c.setSubBusy(subID, false)
+	return c.updater.ReprocessSaved(c.rootCtx, subID)
+}
+
+// TestPreprocessCommand runs cmdLine against the cached raw/profile payload for subID
+// (or a minimal sample JSON when none is available) and checks the resulting output.
+func (c *Controller) TestPreprocessCommand(subID, cmdLine string) (string, error) {
+	trimmed := strings.TrimSpace(cmdLine)
+	if trimmed == "" {
+		return "", errors.New("请先输入预处理命令")
+	}
+	snap := c.store.Snapshot()
+	paths := c.store.Paths()
+
+	var (
+		subName     string
+		profilePath string
+		input       []byte
+		sourceLabel = "示例配置"
+	)
+	if subID != "" {
+		if s, ok := c.store.GetSubscription(subID); ok {
+			subName = s.Name
+		}
+		profilePath = paths.ProfilePath(subID)
+		if data, err := os.ReadFile(paths.RawProfilePath(subID)); err == nil {
+			input = data
+			sourceLabel = "当前订阅原始缓存"
+		} else if data, err := os.ReadFile(profilePath); err == nil {
+			input = data
+			sourceLabel = "当前订阅本地配置"
+		}
+	}
+	if len(input) == 0 {
+		input = []byte(`{"log":{"level":"info"},"inbounds":[{"type":"mixed","listen":"127.0.0.1","listen_port":7890}],"outbounds":[{"type":"direct","tag":"direct"}]}`)
+	}
+
+	ppRes, err := core.RunPreprocess(c.rootCtx, trimmed, input, core.PreprocessContext{
+		WorkDir:     paths.DataDir(),
+		SubID:       subID,
+		SubName:     subName,
+		ProfilePath: profilePath,
+	})
+	if err != nil {
+		return "", err
+	}
+
+	tmp, err := os.CreateTemp("", "boxarchive-pptest-*.json")
+	if err != nil {
+		return "", fmt.Errorf("创建校验临时文件失败: %w", err)
+	}
+	tmpPath := tmp.Name()
+	defer func() { _ = os.Remove(tmpPath) }()
+	if _, err := tmp.Write(ppRes.Output); err != nil {
+		_ = tmp.Close()
+		return "", err
+	}
+	if err := tmp.Close(); err != nil {
+		return "", err
+	}
+
+	checkLabel := "JSON 校验通过"
+	if binPath, berr := core.ResolveActiveBinary(snap, paths); berr == nil {
+		if cerr := core.ValidateConfig(c.rootCtx, binPath, tmpPath); cerr != nil {
+			return "", cerr
+		}
+		checkLabel = "sing-box check 通过"
+	} else {
+		var obj map[string]any
+		if jerr := json.Unmarshal(ppRes.Output, &obj); jerr != nil {
+			return "", fmt.Errorf("输出不是有效的 JSON 对象: %w", jerr)
+		}
+	}
+
+	return fmt.Sprintf("预处理并%s（耗时 %dms，输出 %.1f KB，基于%s）",
+		checkLabel, ppRes.Duration.Milliseconds(), float64(len(ppRes.Output))/1024.0, sourceLabel), nil
+}
+
 // SaveSubscription creates or updates a subscription, optionally triggering an immediate update.
 func (c *Controller) SaveSubscription(subCfg config.Subscription, updateNow bool) (config.Subscription, error) {
+	var (
+		prev      config.Subscription
+		hadPrev   bool
+		ppChanged bool
+	)
+	if subCfg.ID != "" {
+		prev, hadPrev = c.store.GetSubscription(subCfg.ID)
+	}
 	saved, err := c.store.UpsertSubscription(subCfg)
 	if err != nil {
 		return config.Subscription{}, err
+	}
+	if hadPrev {
+		ppChanged = prev.PreprocessMode != saved.PreprocessMode ||
+			strings.TrimSpace(prev.PreprocessCmd) != strings.TrimSpace(saved.PreprocessCmd)
 	}
 	c.invalidateProxyPreview()
 	c.setNotice("ok", fmt.Sprintf("已保存订阅「%s」", saved.Name))
 	if updateNow {
 		go c.UpdateSubscription(saved.ID)
+	} else if ppChanged && c.hasLocalSubSource(saved.ID) {
+		go c.ReprocessSubscription(saved.ID)
 	}
 	return saved, nil
+}
+
+func (c *Controller) hasLocalSubSource(subID string) bool {
+	if subID == "" {
+		return false
+	}
+	paths := c.store.Paths()
+	if _, err := os.Stat(paths.RawProfilePath(subID)); err == nil {
+		return true
+	}
+	_, err := os.Stat(paths.ProfilePath(subID))
+	return err == nil
 }
 
 // DeleteSubscription removes a subscription; if active and running, stops core first.
@@ -1388,11 +1531,18 @@ func (c *Controller) DeleteSubscription(subID string) error {
 	return nil
 }
 
-// SaveSettings validates and persists settings, refreshing proxy/UI if needed.
+// SaveSettings validates and persists settings, refreshing proxy/UI and smoothly
+// applying preprocess or mixed-port overrides when changed.
 func (c *Controller) SaveSettings(st config.Settings) error {
+	prev := c.store.Snapshot().Settings
 	if err := c.store.UpdateSettings(st); err != nil {
 		return err
 	}
+	preprocessChanged := strings.TrimSpace(prev.PreprocessCmd) != strings.TrimSpace(st.PreprocessCmd)
+	mixedChanged := prev.OverrideMixedPort != st.OverrideMixedPort ||
+		prev.MixedListenPort != st.MixedListenPort ||
+		prev.MixedAllowLAN != st.MixedAllowLAN
+
 	c.mu.Lock()
 	hook := c.onSettingsSaved
 	c.mu.Unlock()
@@ -1402,7 +1552,32 @@ func (c *Controller) SaveSettings(st config.Settings) error {
 	c.invalidateProxyPreview()
 	c.syncSystemProxyIfEnabled()
 	c.setNotice("ok", "设置已保存")
+
+	if preprocessChanged || mixedChanged {
+		go c.applyOverrideSettingsAsync(preprocessChanged, mixedChanged)
+	}
 	return nil
+}
+
+func (c *Controller) applyOverrideSettingsAsync(preprocessChanged, mixedChanged bool) {
+	active, ok := c.store.ActiveSubscription()
+	if !ok {
+		return
+	}
+	inheritsGlobal := active.PreprocessMode == "" || active.PreprocessMode == config.PreprocessModeInherit
+	if preprocessChanged && inheritsGlobal && c.hasLocalSubSource(active.ID) {
+		res := c.ReprocessSubscription(active.ID)
+		if res.Err != nil {
+			return
+		}
+		if !res.Reloaded && mixedChanged && c.coreMgr.IsRunning() {
+			_ = c.ReloadCore()
+		}
+		return
+	}
+	if mixedChanged && c.coreMgr.IsRunning() {
+		_ = c.ReloadCore()
+	}
 }
 
 // ShowMainWindow reveals and focuses the main window, lazily creating it if closed.

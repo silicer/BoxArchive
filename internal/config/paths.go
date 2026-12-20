@@ -122,6 +122,11 @@ func (p *Paths) ProfilePath(id string) string {
 	return filepath.Join(p.ProfilesDir(), sanitizeID(id)+".json")
 }
 
+// RawProfilePath returns the cached un-preprocessed subscription payload path for id.
+func (p *Paths) RawProfilePath(id string) string {
+	return filepath.Join(p.ProfilesDir(), sanitizeID(id)+".raw")
+}
+
 // BackupPath returns the rollback backup config file path for subscription id.
 func (p *Paths) BackupPath(id string) string {
 	return filepath.Join(p.ProfilesDir(), sanitizeID(id)+".bak.json")

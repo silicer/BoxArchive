@@ -102,14 +102,6 @@ func (u *Updater) updateOnce(ctx context.Context, subID string) UpdateResult {
 	}
 
 	res := UpdateResult{SubID: sub.ID, SubName: sub.Name}
-	paths := u.store.Paths()
-
-	binPath, err := core.ResolveActiveBinary(snap, paths)
-	if err != nil {
-		res.Err = err
-		u.recordError(sub.ID, err)
-		return res
-	}
 
 	ua := strings.TrimSpace(sub.UserAgent)
 	if ua == "" {
@@ -170,10 +162,80 @@ func (u *Updater) updateOnce(ctx context.Context, subID string) UpdateResult {
 	}
 
 	userInfo := ParseUserInfo(resp.Header.Get("Subscription-Userinfo"))
-	res.UserInfo = userInfo
+	return u.applyAndCommit(ctx, sub, snap, body, userInfo, true)
+}
+
+// ReprocessSaved re-runs the effective preprocess command on the cached raw
+// subscription payload (falling back to profile.json for legacy profiles) and
+// validates/commits/reloads without fetching from the network.
+func (u *Updater) ReprocessSaved(ctx context.Context, subID string) UpdateResult {
+	lock := u.lockFor(subID)
+	lock.Lock()
+	defer lock.Unlock()
+
+	res := u.reprocessOnce(ctx, subID)
+	if u.hooks.OnUpdated != nil {
+		u.hooks.OnUpdated(res)
+	}
+	return res
+}
+
+func (u *Updater) reprocessOnce(ctx context.Context, subID string) UpdateResult {
+	snap := u.store.Snapshot()
+	var sub config.Subscription
+	found := false
+	for _, s := range snap.Subscriptions {
+		if s.ID == subID {
+			sub = s
+			found = true
+			break
+		}
+	}
+	if !found {
+		return UpdateResult{SubID: subID, Err: fmt.Errorf("订阅 %q 不存在", subID)}
+	}
+	paths := u.store.Paths()
+	rawBody, err := os.ReadFile(paths.RawProfilePath(sub.ID))
+	if err != nil {
+		rawBody, err = os.ReadFile(paths.ProfilePath(sub.ID))
+		if err != nil {
+			res := UpdateResult{SubID: sub.ID, SubName: sub.Name, Err: errors.New("本地尚无已缓存的订阅内容，请先更新订阅")}
+			return res
+		}
+	}
+	return u.applyAndCommit(ctx, sub, snap, rawBody, config.SubUserInfo{}, false)
+}
+
+func (u *Updater) applyAndCommit(ctx context.Context, sub config.Subscription, snap config.AppState, rawBody []byte, userInfo config.SubUserInfo, fromNetwork bool) UpdateResult {
+	res := UpdateResult{SubID: sub.ID, SubName: sub.Name, UserInfo: userInfo}
+	paths := u.store.Paths()
+
+	binPath, err := core.ResolveActiveBinary(snap, paths)
+	if err != nil {
+		res.Err = err
+		u.recordError(sub.ID, err)
+		return res
+	}
+
+	profilePath := paths.ProfilePath(sub.ID)
+	processed := rawBody
+	if cmdLine := config.ResolvePreprocessCmd(sub, snap.Settings); cmdLine != "" {
+		ppRes, ppErr := core.RunPreprocess(ctx, cmdLine, rawBody, core.PreprocessContext{
+			WorkDir:     paths.DataDir(),
+			SubID:       sub.ID,
+			SubName:     sub.Name,
+			ProfilePath: profilePath,
+		})
+		if ppErr != nil {
+			res.Err = ppErr
+			u.recordError(sub.ID, ppErr)
+			return res
+		}
+		processed = ppRes.Output
+	}
 
 	tmpPath := paths.TempPath(sub.ID)
-	if err := config.AtomicWriteFile(tmpPath, body, 0o600); err != nil {
+	if err := config.AtomicWriteFile(tmpPath, processed, 0o600); err != nil {
 		res.Err = fmt.Errorf("写入临时配置失败: %w", err)
 		u.recordError(sub.ID, res.Err)
 		return res
@@ -187,10 +249,20 @@ func (u *Updater) updateOnce(ctx context.Context, subID string) UpdateResult {
 		return res
 	}
 
-	sum := sha256.Sum256(body)
+	rawPath := paths.RawProfilePath(sub.ID)
+	if fromNetwork {
+		if err := config.AtomicWriteFile(rawPath, rawBody, 0o600); err != nil {
+			res.Err = fmt.Errorf("保存原始订阅缓存失败: %w", err)
+			u.recordError(sub.ID, res.Err)
+			return res
+		}
+	} else if _, err := os.Stat(rawPath); err != nil {
+		_ = config.AtomicWriteFile(rawPath, rawBody, 0o600)
+	}
+
+	sum := sha256.Sum256(processed)
 	newHash := hex.EncodeToString(sum[:])
 
-	profilePath := paths.ProfilePath(sub.ID)
 	backupPath := paths.BackupPath(sub.ID)
 	now := time.Now()
 
@@ -198,7 +270,9 @@ func (u *Updater) updateOnce(ctx context.Context, subID string) UpdateResult {
 	if readErr == nil && sub.HasConfig && sub.LastHash == newHash {
 		_ = u.store.MutateSubscription(sub.ID, func(s *config.Subscription) {
 			s.LastChecked = now
-			s.LastUpdated = now
+			if fromNetwork {
+				s.LastUpdated = now
+			}
 			s.LastStatus = config.SubStatusOK
 			s.LastError = ""
 			if userInfo.Present {
@@ -231,7 +305,9 @@ func (u *Updater) updateOnce(ctx context.Context, subID string) UpdateResult {
 		s.HasConfig = true
 		s.LastHash = newHash
 		s.LastChecked = now
-		s.LastUpdated = now
+		if fromNetwork || s.LastUpdated.IsZero() {
+			s.LastUpdated = now
+		}
 		s.LastStatus = config.SubStatusOK
 		s.LastError = ""
 		if userInfo.Present {

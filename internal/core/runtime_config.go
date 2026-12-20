@@ -59,11 +59,26 @@ func SupportsNativeAPI(versionLine string) bool {
 	return maj > 1 || (maj == 1 && min >= 14)
 }
 
+// RuntimeOptions configures runtime-only overrides applied after preprocessing
+// and before control API injection.
+type RuntimeOptions struct {
+	OverrideMixedPort bool
+	MixedListenPort   int
+	MixedAllowLAN     bool
+}
+
 // PrepareRuntimeConfig reads profilePath without modifying it, ensures
 // experimental.cache_file is enabled if absent, reuses or injects a local
 // control API (sing-box 1.14+ native API or Clash API fallback), and writes
 // the resulting runtime config atomically to runtimePath.
 func PrepareRuntimeConfig(profilePath, runtimePath, versionLine string) (ControlEndpoint, error) {
+	return PrepareRuntimeConfigWithOptions(profilePath, runtimePath, versionLine, RuntimeOptions{})
+}
+
+// PrepareRuntimeConfigWithOptions applies optional mixed inbound overrides,
+// ensures experimental.cache_file is enabled if absent, reuses or injects a
+// local control API, and writes the resulting config atomically to runtimePath.
+func PrepareRuntimeConfigWithOptions(profilePath, runtimePath, versionLine string, opts RuntimeOptions) (ControlEndpoint, error) {
 	data, err := os.ReadFile(profilePath)
 	if err != nil {
 		return ControlEndpoint{}, fmt.Errorf("读取订阅配置失败: %w", err)
@@ -74,6 +89,12 @@ func PrepareRuntimeConfig(profilePath, runtimePath, versionLine string) (Control
 	}
 	if root == nil {
 		return ControlEndpoint{}, errors.New("订阅配置根节点不是有效的 JSON 对象")
+	}
+
+	if opts.OverrideMixedPort {
+		if err := applyMixedInboundOverride(root, opts.MixedListenPort, opts.MixedAllowLAN); err != nil {
+			return ControlEndpoint{}, err
+		}
 	}
 
 	exp := ensureObjectField(root, "experimental")
@@ -114,6 +135,50 @@ func ensureObjectField(parent map[string]any, key string) map[string]any {
 	m := make(map[string]any)
 	parent[key] = m
 	return m
+}
+
+func applyMixedInboundOverride(root map[string]any, port int, allowLAN bool) error {
+	if port < 1 || port > 65535 {
+		return errors.New("监听端口覆写端口必须在 1 到 65535 之间")
+	}
+	listen := "127.0.0.1"
+	if allowLAN {
+		listen = "0.0.0.0"
+	}
+
+	var inbounds []any
+	if raw, ok := root["inbounds"]; ok {
+		if list, ok := raw.([]any); ok {
+			inbounds = list
+		}
+	}
+
+	usedTags := make(map[string]struct{}, len(inbounds))
+	for _, entry := range inbounds {
+		obj, ok := entry.(map[string]any)
+		if !ok || obj == nil {
+			continue
+		}
+		if tag, ok := obj["tag"].(string); ok && strings.TrimSpace(tag) != "" {
+			usedTags[strings.TrimSpace(tag)] = struct{}{}
+		}
+		typ, _ := obj["type"].(string)
+		if strings.EqualFold(strings.TrimSpace(typ), "mixed") {
+			obj["listen"] = listen
+			obj["listen_port"] = port
+			return nil
+		}
+	}
+
+	tag := uniqueTag("boxarchive-mixed-in", usedTags)
+	inbounds = append(inbounds, map[string]any{
+		"type":        "mixed",
+		"tag":         tag,
+		"listen":      listen,
+		"listen_port": port,
+	})
+	root["inbounds"] = inbounds
+	return nil
 }
 
 func ensureNativeAPIService(root map[string]any) (ControlEndpoint, error) {

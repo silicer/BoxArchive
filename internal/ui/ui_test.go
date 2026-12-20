@@ -660,3 +660,104 @@ func TestEmojiFontFamilyHelpersAndSoftEmbed(t *testing.T) {
 		}
 	}
 }
+
+func TestSettingsPreprocessMixedOverrideAndMirrorDebounce(t *testing.T) {
+	view, ctrl := newTestView(t, true)
+	ctrl.SetReleaseClient(&core.ReleaseClient{
+		ReleasesAPIURL: "http://127.0.0.1:1/releases", // unreachable; not needed for focus/debounce test
+		GOOS:           runtime.GOOS,
+		GOARCH:         runtime.GOARCH,
+	})
+
+	tt := ui.NewTesterWith(view.View, 980, 1280, ui.TesterOptions{
+		Preferences: ui.Preferences{ReduceMotion: true},
+	})
+
+	// 1. Settings -> 代理与更新: preprocess + mixed override toggle, validation, and save.
+	if err := tt.Click("设置"); err != nil {
+		t.Fatalf("click Settings: %v", err)
+	}
+	if err := tt.Click("代理与更新"); err != nil {
+		t.Fatalf("click proxy category: %v", err)
+	}
+	if !tt.HasText("订阅配置预处理 / 覆写") || !tt.HasText("监听端口覆写（mixed 入站）") {
+		t.Fatalf("expected preprocess & mixed override groups, texts: %v", tt.Texts())
+	}
+	if tt.HasText("允许局域网连接（监听 0.0.0.0）") {
+		t.Fatal("LAN switch should be hidden before enabling mixed port override")
+	}
+
+	if err := tt.Click("开启监听端口覆写"); err != nil {
+		t.Fatalf("toggle mixed override: %v", err)
+	}
+	if !tt.HasText("允许局域网连接（监听 0.0.0.0）") {
+		t.Fatalf("expected LAN switch revealed after enabling override, texts: %v", tt.Texts())
+	}
+	if err := tt.Click("开启局域网连接（监听 0.0.0.0）"); err != nil {
+		t.Fatalf("toggle allow LAN: %v", err)
+	}
+
+	// Out-of-range port rejected cleanly.
+	view.settingsMixedPortText = "99999"
+	view.settingsDirty = true
+	tt.Frame()
+	if err := tt.Click("保存设置"); err != nil {
+		t.Fatalf("save invalid mixed port: %v", err)
+	}
+	if !tt.HasText("监听端口覆写端口必须在 1 到 65535 之间") {
+		t.Fatalf("expected mixed port validation error, texts: %v", tt.Texts())
+	}
+
+	// Valid settings persisted cleanly.
+	view.settingsDraft.PreprocessCmd = `jq '.log.level = "info"'`
+	view.settingsMixedPortText = "10888"
+	tt.Frame()
+	if err := tt.Click("保存设置"); err != nil {
+		t.Fatalf("save valid settings: %v", err)
+	}
+	saved := ctrl.Snapshot().AppState.Settings
+	if !saved.OverrideMixedPort || !saved.MixedAllowLAN || saved.MixedListenPort != 10888 || saved.PreprocessCmd != `jq '.log.level = "info"'` {
+		t.Fatalf("unexpected saved settings: %+v", saved)
+	}
+
+	// 2. Kernel releases modal: typing into GitHub mirror must NOT save/notify per keystroke,
+	//    and flushing via close persists once.
+	if err := tt.Click("内核与路径"); err != nil {
+		t.Fatalf("click kernel category: %v", err)
+	}
+	if err := tt.Click("在线下载版本"); err != nil {
+		t.Fatalf("open releases modal: %v", err)
+	}
+	baseNoticeID := ctrl.Snapshot().Notice.ID
+	if err := tt.Click("GitHub 加速镜像地址"); err != nil {
+		t.Fatalf("focus mirror input: %v", err)
+	}
+	tt.Type("https://mirror.example.com")
+	tt.Frame()
+	if !view.coreRelModal.MirrorDirty {
+		t.Fatal("expected MirrorDirty=true while typing")
+	}
+	if got := ctrl.Snapshot().Notice.ID; got != baseNoticeID {
+		t.Fatalf("must NOT emit save notice per keystroke, base=%d got=%d", baseNoticeID, got)
+	}
+	if got := ctrl.Snapshot().AppState.Settings.GitHubMirrorURL; got != "" {
+		t.Fatalf("must NOT persist mirror URL while still typing, got %q", got)
+	}
+
+	if err := tt.Click("关闭"); err != nil {
+		t.Fatalf("close releases modal: %v", err)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if ctrl.Snapshot().AppState.Settings.GitHubMirrorURL == "https://mirror.example.com" {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if got := ctrl.Snapshot().AppState.Settings.GitHubMirrorURL; got != "https://mirror.example.com" {
+		t.Fatalf("expected mirror URL flushed on close, got %q", got)
+	}
+	if got := ctrl.Snapshot().Notice.ID; got != baseNoticeID+1 {
+		t.Fatalf("expected exactly 1 save notice after flushing mirror URL, base=%d got=%d", baseNoticeID, got)
+	}
+}

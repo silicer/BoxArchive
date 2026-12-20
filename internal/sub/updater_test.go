@@ -218,3 +218,85 @@ func TestUpdaterValidationUnchangedAndRollback(t *testing.T) {
 		t.Fatalf("expected rolled-back config on disk, got %s", string(cfgAfterRollback))
 	}
 }
+
+func TestUpdaterPreprocessRawCacheAndReprocess(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("sh-based preprocess test runs on unix")
+	}
+	bin := buildFakeSingBox(t)
+	dir := t.TempDir()
+	paths := config.NewPaths(filepath.Join(dir, "data"))
+	store, err := config.OpenStore(paths)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Global command converts non-JSON raw text into valid sing-box JSON.
+	if err := store.UpdateSettings(config.Settings{
+		SingBoxPath:   bin,
+		PreprocessCmd: `printf '{"converted":"%s","inbounds":[]}' "$(cat)"`,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		_, _ = w.Write([]byte("raw-token-v1"))
+	}))
+	defer srv.Close()
+
+	sub1, err := store.UpsertSubscription(config.Subscription{
+		Name:      "ConvertSub",
+		URL:       srv.URL,
+		ProxyMode: config.ProxyModeDirect,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	updater := NewUpdater(store, ReloadHooks{})
+	res1 := updater.Update(context.Background(), sub1.ID)
+	if res1.Err != nil || !res1.Changed {
+		t.Fatalf("initial preprocessed update failed: %+v", res1)
+	}
+	rawBytes, err := os.ReadFile(paths.RawProfilePath(sub1.ID))
+	if err != nil || string(rawBytes) != "raw-token-v1" {
+		t.Fatalf("expected raw cached payload, got %q err=%v", string(rawBytes), err)
+	}
+	prof1, _ := os.ReadFile(paths.ProfilePath(sub1.ID))
+	if string(prof1) != `{"converted":"raw-token-v1","inbounds":[]}` {
+		t.Fatalf("unexpected preprocessed profile: %s", string(prof1))
+	}
+
+	// Change preprocess command and reprocess locally without hitting HTTP server again.
+	st := store.Snapshot().Settings
+	st.PreprocessCmd = `printf '{"converted_v2":"%s","inbounds":[]}' "$(cat)"`
+	if err := store.UpdateSettings(st); err != nil {
+		t.Fatal(err)
+	}
+	res2 := updater.ReprocessSaved(context.Background(), sub1.ID)
+	if res2.Err != nil || !res2.Changed {
+		t.Fatalf("ReprocessSaved failed: %+v", res2)
+	}
+	if got := hits.Load(); got != 1 {
+		t.Fatalf("expected no extra HTTP request during ReprocessSaved, hits=%d", got)
+	}
+	prof2, _ := os.ReadFile(paths.ProfilePath(sub1.ID))
+	if string(prof2) != `{"converted_v2":"raw-token-v1","inbounds":[]}` {
+		t.Fatalf("unexpected reprocessed profile: %s", string(prof2))
+	}
+
+	// Failing preprocess preserves previous profile.json cleanly.
+	st.PreprocessCmd = "echo bad-pp >&2; exit 1"
+	if err := store.UpdateSettings(st); err != nil {
+		t.Fatal(err)
+	}
+	res3 := updater.ReprocessSaved(context.Background(), sub1.ID)
+	if res3.Err == nil {
+		t.Fatal("expected error from failing preprocess command")
+	}
+	prof3, _ := os.ReadFile(paths.ProfilePath(sub1.ID))
+	if string(prof3) != string(prof2) {
+		t.Fatalf("profile.json must remain intact on preprocess failure, got %s", string(prof3))
+	}
+}

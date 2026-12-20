@@ -13,17 +13,19 @@ import (
 )
 
 type subModalState struct {
-	Open         bool
-	EditingID    string
-	Name         string
-	URL          string
-	AutoUpdate   bool
-	IntervalText string
-	UserAgent    string
-	ProxyMode    string
-	ProxyURL     string
-	UpdateNow    bool
-	Err          string
+	Open           bool
+	EditingID      string
+	Name           string
+	URL            string
+	AutoUpdate     bool
+	IntervalText   string
+	UserAgent      string
+	ProxyMode      string
+	ProxyURL       string
+	PreprocessMode string
+	PreprocessCmd  string
+	UpdateNow      bool
+	Err            string
 }
 
 type deleteModalState struct {
@@ -33,11 +35,12 @@ type deleteModalState struct {
 }
 
 type coreReleasesModalState struct {
-	Open       bool
-	ProxyMode  string
-	MirrorURL  string
-	IncludePre bool
-	ActionErr  string
+	Open        bool
+	ProxyMode   string
+	MirrorURL   string
+	MirrorDirty bool
+	IncludePre  bool
+	ActionErr   string
 }
 
 type coreImportModalState struct {
@@ -102,9 +105,18 @@ type AppView struct {
 	settingsTab              int
 	settingsDraft            config.Settings
 	settingsPortText         string
+	settingsMixedPortText    string
 	settingsDelayTimeoutText string
 	settingsDirty            bool
 	settingsErr              string
+	ppTestMu                 sync.Mutex
+	ppTestLoading            bool
+	ppTestOK                 string
+	ppTestErr                string
+	subPPTestMu              sync.Mutex
+	subPPTestLoading         bool
+	subPPTestOK              string
+	subPPTestErr             string
 	binCheckMu               sync.Mutex
 	binCheckLoading          bool
 	binCheckOK               string
@@ -125,6 +137,7 @@ func NewAppView(ctrl *app.Controller) *AppView {
 		logsAutoScroll:           true,
 		settingsDraft:            snap.AppState.Settings,
 		settingsPortText:         fmt.Sprintf("%d", snap.AppState.Settings.SysProxyPort),
+		settingsMixedPortText:    fmt.Sprintf("%d", snap.AppState.Settings.MixedListenPort),
 		settingsDelayTimeoutText: fmt.Sprintf("%d", snap.AppState.Settings.DelayTestTimeoutMs),
 	}
 }
@@ -137,6 +150,7 @@ func (v *AppView) View(c *ui.Context) {
 	if !v.settingsDirty {
 		v.settingsDraft = st.AppState.Settings
 		v.settingsPortText = fmt.Sprintf("%d", st.AppState.Settings.SysProxyPort)
+		v.settingsMixedPortText = fmt.Sprintf("%d", st.AppState.Settings.MixedListenPort)
 		v.settingsDelayTimeoutText = fmt.Sprintf("%d", st.AppState.Settings.DelayTestTimeoutMs)
 	}
 

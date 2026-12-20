@@ -22,6 +22,10 @@ const (
 	ProxyModeDirect  = "direct"
 	ProxyModeCustom  = "custom"
 
+	PreprocessModeInherit  = "inherit"
+	PreprocessModeDisabled = "disabled"
+	PreprocessModeCustom   = "custom"
+
 	SubStatusNever = "never"
 	SubStatusOK    = "ok"
 	SubStatusError = "error"
@@ -37,6 +41,7 @@ const (
 	DefaultIntervalHours    = 24
 	DefaultSysProxyHost     = "127.0.0.1"
 	DefaultSysProxyPort     = 7890
+	DefaultMixedListenPort  = 7890
 	DefaultDelayTestURL     = "https://www.gstatic.com/generate_204"
 	DefaultDelayTestTimeout = 5000
 	MinDelayTestTimeoutMs   = 500
@@ -59,6 +64,10 @@ type Settings struct {
 	CoreIncludePreRelease bool   `json:"core_include_prerelease"`
 	DelayTestURL          string `json:"delay_test_url"`
 	DelayTestTimeoutMs    int    `json:"delay_test_timeout_ms"`
+	PreprocessCmd         string `json:"preprocess_cmd"`
+	OverrideMixedPort     bool   `json:"override_mixed_port"`
+	MixedListenPort       int    `json:"mixed_listen_port"`
+	MixedAllowLAN         bool   `json:"mixed_allow_lan"`
 }
 
 // ManagedCore describes a downloaded or locally imported sing-box kernel entry.
@@ -85,21 +94,23 @@ type SubUserInfo struct {
 
 // Subscription describes a sing-box JSON subscription entry and its sync status.
 type Subscription struct {
-	ID            string      `json:"id"`
-	Name          string      `json:"name"`
-	URL           string      `json:"url"`
-	UserAgent     string      `json:"user_agent"`
-	AutoUpdate    bool        `json:"auto_update"`
-	IntervalHours int         `json:"interval_hours"`
-	ProxyMode     string      `json:"proxy_mode"`
-	ProxyURL      string      `json:"proxy_url"`
-	LastUpdated   time.Time   `json:"last_updated"`
-	LastChecked   time.Time   `json:"last_checked"`
-	LastHash      string      `json:"last_hash"`
-	LastStatus    string      `json:"last_status"`
-	LastError     string      `json:"last_error"`
-	UserInfo      SubUserInfo `json:"user_info"`
-	HasConfig     bool        `json:"has_config"`
+	ID             string      `json:"id"`
+	Name           string      `json:"name"`
+	URL            string      `json:"url"`
+	UserAgent      string      `json:"user_agent"`
+	AutoUpdate     bool        `json:"auto_update"`
+	IntervalHours  int         `json:"interval_hours"`
+	ProxyMode      string      `json:"proxy_mode"`
+	ProxyURL       string      `json:"proxy_url"`
+	PreprocessMode string      `json:"preprocess_mode"`
+	PreprocessCmd  string      `json:"preprocess_cmd"`
+	LastUpdated    time.Time   `json:"last_updated"`
+	LastChecked    time.Time   `json:"last_checked"`
+	LastHash       string      `json:"last_hash"`
+	LastStatus     string      `json:"last_status"`
+	LastError      string      `json:"last_error"`
+	UserInfo       SubUserInfo `json:"user_info"`
+	HasConfig      bool        `json:"has_config"`
 }
 
 // AppState is the persisted state written to state.json.
@@ -123,6 +134,7 @@ func DefaultSettings() Settings {
 		CoreProxyMode:      CoreProxyInherit,
 		DelayTestURL:       DefaultDelayTestURL,
 		DelayTestTimeoutMs: DefaultDelayTestTimeout,
+		MixedListenPort:    DefaultMixedListenPort,
 	}
 }
 
@@ -197,6 +209,10 @@ func normalizeState(st *AppState) {
 	if st.Settings.DelayTestTimeoutMs < MinDelayTestTimeoutMs || st.Settings.DelayTestTimeoutMs > MaxDelayTestTimeoutMs {
 		st.Settings.DelayTestTimeoutMs = DefaultDelayTestTimeout
 	}
+	st.Settings.PreprocessCmd = strings.TrimSpace(st.Settings.PreprocessCmd)
+	if st.Settings.MixedListenPort <= 0 || st.Settings.MixedListenPort > 65535 {
+		st.Settings.MixedListenPort = DefaultMixedListenPort
+	}
 	activeFound := false
 	for i := range st.Subscriptions {
 		sub := &st.Subscriptions[i]
@@ -209,6 +225,12 @@ func normalizeState(st *AppState) {
 		if sub.ProxyMode == "" {
 			sub.ProxyMode = ProxyModeInherit
 		}
+		switch sub.PreprocessMode {
+		case PreprocessModeInherit, PreprocessModeDisabled, PreprocessModeCustom:
+		default:
+			sub.PreprocessMode = PreprocessModeInherit
+		}
+		sub.PreprocessCmd = strings.TrimSpace(sub.PreprocessCmd)
 		if sub.LastStatus == "" {
 			sub.LastStatus = SubStatusNever
 		}
@@ -463,6 +485,10 @@ func (s *Store) UpsertSubscription(sub Subscription) (Subscription, error) {
 	if sub.ProxyMode == "" {
 		sub.ProxyMode = ProxyModeInherit
 	}
+	sub.PreprocessCmd = strings.TrimSpace(sub.PreprocessCmd)
+	if sub.PreprocessMode == "" {
+		sub.PreprocessMode = PreprocessModeInherit
+	}
 	if sub.IntervalHours == 0 && !sub.AutoUpdate {
 		sub.IntervalHours = DefaultIntervalHours
 	}
@@ -536,7 +562,13 @@ func (s *Store) DeleteSubscription(id string) error {
 	if err := s.saveLocked(); err != nil {
 		return err
 	}
-	for _, p := range []string{s.paths.ProfilePath(id), s.paths.BackupPath(id), s.paths.TempPath(id)} {
+	for _, p := range []string{
+		s.paths.ProfilePath(id),
+		s.paths.RawProfilePath(id),
+		s.paths.BackupPath(id),
+		s.paths.TempPath(id),
+		s.paths.RuntimeConfigPath(id),
+	} {
 		_ = os.Remove(p)
 	}
 	return nil
@@ -610,6 +642,10 @@ func (s *Store) UpdateSettings(st Settings) error {
 	if st.DelayTestTimeoutMs == 0 {
 		st.DelayTestTimeoutMs = DefaultDelayTestTimeout
 	}
+	st.PreprocessCmd = strings.TrimSpace(st.PreprocessCmd)
+	if !st.OverrideMixedPort && st.MixedListenPort == 0 {
+		st.MixedListenPort = DefaultMixedListenPort
+	}
 	if err := ValidateSettingsInput(st); err != nil {
 		return err
 	}
@@ -658,7 +694,28 @@ func ValidateSubscriptionInput(sub Subscription) error {
 	default:
 		return fmt.Errorf("未知拉取网络模式: %q", sub.ProxyMode)
 	}
+	switch sub.PreprocessMode {
+	case "", PreprocessModeInherit, PreprocessModeDisabled:
+	case PreprocessModeCustom:
+		if strings.TrimSpace(sub.PreprocessCmd) == "" {
+			return errors.New("选择自定义预处理时必须填写命令")
+		}
+	default:
+		return fmt.Errorf("未知预处理模式: %q", sub.PreprocessMode)
+	}
 	return nil
+}
+
+// ResolvePreprocessCmd returns the effective preprocessing shell command for sub.
+func ResolvePreprocessCmd(sub Subscription, st Settings) string {
+	switch sub.PreprocessMode {
+	case PreprocessModeDisabled:
+		return ""
+	case PreprocessModeCustom:
+		return strings.TrimSpace(sub.PreprocessCmd)
+	default:
+		return strings.TrimSpace(st.PreprocessCmd)
+	}
 }
 
 // ValidateSettingsInput validates global settings parameters.
@@ -693,6 +750,9 @@ func ValidateSettingsInput(st Settings) error {
 	}
 	if st.DelayTestTimeoutMs != 0 && (st.DelayTestTimeoutMs < MinDelayTestTimeoutMs || st.DelayTestTimeoutMs > MaxDelayTestTimeoutMs) {
 		return fmt.Errorf("测速超时必须在 %d 到 %d 毫秒之间", MinDelayTestTimeoutMs, MaxDelayTestTimeoutMs)
+	}
+	if st.OverrideMixedPort && (st.MixedListenPort < 1 || st.MixedListenPort > 65535) {
+		return errors.New("监听端口覆写端口必须在 1 到 65535 之间")
 	}
 	return nil
 }

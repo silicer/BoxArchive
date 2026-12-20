@@ -364,10 +364,17 @@ func (v *AppView) triggerFetchReleases(c *ui.Context) {
 }
 
 func (v *AppView) saveCoreDownloadPrefsAsync() {
+	v.coreRelModal.MirrorDirty = false
 	proxyMode := v.coreRelModal.ProxyMode
 	mirrorURL := strings.TrimSpace(v.coreRelModal.MirrorURL)
 	includePre := v.coreRelModal.IncludePre
 	go func() { _ = v.ctrl.UpdateCoreDownloadPrefs(proxyMode, mirrorURL, includePre) }()
+}
+
+func (v *AppView) flushCoreMirrorPrefsIfDirty() {
+	if v.coreRelModal.MirrorDirty {
+		v.saveCoreDownloadPrefsAsync()
+	}
 }
 
 func (v *AppView) renderCoreReleasesModal(c *ui.Context, st app.UIState, reduceMotion bool) {
@@ -403,7 +410,11 @@ func (v *AppView) renderCoreReleasesModal(c *ui.Context, st app.UIState, reduceM
 			})
 			ui.Box(c).Grow(1).Children(func() {
 				ui.Field(c, "GitHub 加速镜像前缀（可选）", func() {
-					if BAInput(c, "core-rel-mirror", &v.coreRelModal.MirrorURL, "留空走官方，例如 https://gh-proxy.com/", false).Changed() {
+					mirrorIn := BAInput(c, "core-rel-mirror", &v.coreRelModal.MirrorURL, "留空走官方，例如 https://gh-proxy.com/", false).Label("GitHub 加速镜像地址")
+					if mirrorIn.Changed() {
+						v.coreRelModal.MirrorDirty = true
+					}
+					if v.coreRelModal.MirrorDirty && (mirrorIn.FocusLeft() || mirrorIn.Submitted()) {
 						v.saveCoreDownloadPrefsAsync()
 					}
 				})
@@ -538,6 +549,7 @@ func (v *AppView) renderCoreReleasesModal(c *ui.Context, st app.UIState, reduceM
 							Disabled:     st.CoreDownload.Active,
 							ReduceMotion: reduceMotion,
 						}).Clicked() {
+							v.flushCoreMirrorPrefsIfDirty()
 							v.coreRelModal.ActionErr = ""
 							if err := v.ctrl.StartDownloadCore(rCopy, v.coreRelModal.ProxyMode, v.coreRelModal.MirrorURL); err != nil {
 								v.coreRelModal.ActionErr = err.Error()
@@ -555,9 +567,13 @@ func (v *AppView) renderCoreReleasesModal(c *ui.Context, st app.UIState, reduceM
 			Shape:        ShapeSloped10,
 			ReduceMotion: reduceMotion,
 		}).Clicked() {
+			v.flushCoreMirrorPrefsIfDirty()
 			v.coreRelModal.Open = false
 		}
 	})
+	if !v.coreRelModal.Open && v.coreRelModal.MirrorDirty {
+		v.saveCoreDownloadPrefsAsync()
+	}
 }
 
 func (v *AppView) openCoreImportModal() {

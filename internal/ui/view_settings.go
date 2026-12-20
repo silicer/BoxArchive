@@ -73,7 +73,7 @@ func (v *AppView) renderSettings(c *ui.Context, st app.UIState, reduceMotion boo
 					case 0:
 						v.renderSettingsKernel(c, st, reduceMotion)
 					case 1:
-						v.renderSettingsProxyAndUpdate(c, st)
+						v.renderSettingsProxyAndUpdate(c, st, reduceMotion)
 					case 2:
 						v.renderSettingsSystem(c, st)
 					}
@@ -102,6 +102,7 @@ func (v *AppView) renderSettings(c *ui.Context, st app.UIState, reduceMotion boo
 					}).Clicked() {
 						v.settingsDraft = st.AppState.Settings
 						v.settingsPortText = fmt.Sprintf("%d", st.AppState.Settings.SysProxyPort)
+						v.settingsMixedPortText = fmt.Sprintf("%d", st.AppState.Settings.MixedListenPort)
 						v.settingsDelayTimeoutText = fmt.Sprintf("%d", st.AppState.Settings.DelayTestTimeoutMs)
 						v.settingsDirty = false
 						v.settingsErr = ""
@@ -234,7 +235,7 @@ func (v *AppView) renderSettingsKernel(c *ui.Context, st app.UIState, reduceMoti
 	})
 }
 
-func (v *AppView) renderSettingsProxyAndUpdate(c *ui.Context, st app.UIState) {
+func (v *AppView) renderSettingsProxyAndUpdate(c *ui.Context, st app.UIState, reduceMotion bool) {
 	settingGroup(c, "订阅拉取设置", func() {
 		ui.Field(c, "默认 User-Agent", func() {
 			if BAInput(c, "set-ua", &v.settingsDraft.DefaultUserAgent, "sing-box", false).Changed() {
@@ -249,9 +250,103 @@ func (v *AppView) renderSettingsProxyAndUpdate(c *ui.Context, st app.UIState) {
 		})
 	})
 
+	settingGroup(c, "订阅配置预处理 / 覆写", func() {
+		ui.Field(c, "全局默认预处理命令（stdin → stdout，留空不启用）", func() {
+			if BAInput(c, "set-preprocess-cmd", &v.settingsDraft.PreprocessCmd, `例如 jq '.log.level = "info"' 或 python3 patch.py`, false).Changed() {
+				v.settingsDirty = true
+				v.ppTestMu.Lock()
+				v.ppTestOK = ""
+				v.ppTestErr = ""
+				v.ppTestMu.Unlock()
+			}
+		})
+		ui.Textf(c, "工作目录为便携 data/ 目录（%s），可将脚本放于此目录方便迁移；通过 stdin 传入原始订阅、读取 stdout 作为最终配置，并注入 BOXARCHIVE_DATA_DIR / BOXARCHIVE_SUB_ID / BOXARCHIVE_SUB_NAME / BOXARCHIVE_PROFILE_PATH。", st.DataDir).
+			FontSize(11.5).TextColor(ColorSecondaryText)
+
+		v.ppTestMu.Lock()
+		ppLoading := v.ppTestLoading
+		ppOK := v.ppTestOK
+		ppErr := v.ppTestErr
+		v.ppTestMu.Unlock()
+
+		ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(10).Children(func() {
+			lbl := "测试预处理"
+			if ppLoading {
+				lbl = "测试中..."
+			}
+			if BAButton(c, ButtonOpts{
+				Key:          "settings-test-preprocess",
+				Label:        lbl,
+				Variant:      BtnSecondary,
+				Shape:        ShapeFlat,
+				Compact:      true,
+				Disabled:     ppLoading || strings.TrimSpace(v.settingsDraft.PreprocessCmd) == "",
+				ReduceMotion: reduceMotion,
+			}).Clicked() {
+				v.ppTestMu.Lock()
+				v.ppTestLoading = true
+				v.ppTestOK = ""
+				v.ppTestErr = ""
+				v.ppTestMu.Unlock()
+				cmdLine := v.settingsDraft.PreprocessCmd
+				subID := st.AppState.ActiveSubID
+				svc := c.Services()
+				go func() {
+					msg, err := v.ctrl.TestPreprocessCommand(subID, cmdLine)
+					v.ppTestMu.Lock()
+					v.ppTestLoading = false
+					if err != nil {
+						v.ppTestErr = err.Error()
+					} else {
+						v.ppTestOK = msg
+					}
+					v.ppTestMu.Unlock()
+					svc.Invalidate()
+				}()
+			}
+			if ppOK != "" {
+				ui.Text(c, ppOK).Grow(1).FontSize(12).TextColor(ColorOK).LetterSpacing(0)
+			} else if ppErr != "" {
+				ui.Text(c, ppErr).Grow(1).FontSize(12).TextColor(ColorError).LetterSpacing(0)
+			}
+		})
+	})
+
+	settingGroup(c, "监听端口覆写（mixed 入站）", func() {
+		ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(12).Children(func() {
+			ui.Column(c).Grow(1).Gap(2).Children(func() {
+				ui.Text(c, "启用监听端口覆写").FontSize(13).Bold().TextColor(ColorNavy)
+				ui.Text(c, "在预处理完成后，覆写运行时配置中第一个 mixed 入站的端口与监听地址；若原配置无 mixed 入站则自动添加。").FontSize(11.5).TextColor(ColorSecondaryText)
+			})
+			if ui.Switch(c.Key("set-mixed-override"), &v.settingsDraft.OverrideMixedPort).Label("开启监听端口覆写").Changed() {
+				v.settingsDirty = true
+			}
+		})
+
+		if v.settingsDraft.OverrideMixedPort {
+			ui.Field(c, "监听端口 (1–65535)", func() {
+				if BAInput(c, "set-mixed-port", &v.settingsMixedPortText, "7890", false).Changed() {
+					v.settingsDirty = true
+				}
+			})
+
+			ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(12).Children(func() {
+				ui.Column(c).Grow(1).Gap(2).Children(func() {
+					ui.Text(c, "允许局域网连接（监听 0.0.0.0）").FontSize(13).Bold().TextColor(ColorNavy)
+					ui.Text(c, "关闭时仅监听 127.0.0.1，开启后监听 0.0.0.0 供局域网设备连接").FontSize(11.5).TextColor(ColorSecondaryText)
+				})
+				if ui.Switch(c.Key("set-mixed-lan"), &v.settingsDraft.MixedAllowLAN).Label("开启局域网连接（监听 0.0.0.0）").Changed() {
+					v.settingsDirty = true
+				}
+			})
+		}
+	})
+
 	settingGroup(c, "系统代理地址解析", func() {
 		preview := "未检测到有效的 mixed / http / socks 入站端口"
-		if st.SysProxyPreview != "" && !v.settingsDraft.SysProxyManual {
+		if !v.settingsDraft.SysProxyManual && v.settingsDraft.OverrideMixedPort {
+			preview = "跟随监听端口覆写: 127.0.0.1:" + strings.TrimSpace(v.settingsMixedPortText)
+		} else if st.SysProxyPreview != "" && !v.settingsDraft.SysProxyManual {
 			preview = "自动从当前订阅 inbounds 解析: " + st.SysProxyPreview
 		}
 		ui.Text(c, preview).FontSize(12.5).TextColor(ColorIconBlue)
@@ -365,6 +460,14 @@ func (v *AppView) submitSettings(c *ui.Context) {
 		}
 		draft.SysProxyPort = port
 	}
+	if draft.OverrideMixedPort {
+		port, err := strconv.Atoi(strings.TrimSpace(v.settingsMixedPortText))
+		if err != nil {
+			v.settingsErr = "监听端口覆写端口必须是 1 到 65535 之间的整数"
+			return
+		}
+		draft.MixedListenPort = port
+	}
 	timeoutMs, err := strconv.Atoi(strings.TrimSpace(v.settingsDelayTimeoutText))
 	if err != nil {
 		v.settingsErr = "测速超时必须是 500 到 30000 之间的整数（毫秒）"
@@ -377,5 +480,4 @@ func (v *AppView) submitSettings(c *ui.Context) {
 	}
 	v.settingsErr = ""
 	v.settingsDirty = false
-	c.Toast("设置已保存")
 }

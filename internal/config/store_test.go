@@ -321,3 +321,79 @@ func TestDelayTestSettingsAndPreExitState(t *testing.T) {
 		t.Fatalf("expected cleared flags, got %+v", snap3)
 	}
 }
+
+func TestPreprocessMixedOverrideAndCleanup(t *testing.T) {
+	paths := NewPaths(filepath.Join(t.TempDir(), "data"))
+	st, err := OpenStore(paths)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if got := st.Snapshot().Settings.MixedListenPort; got != DefaultMixedListenPort {
+		t.Fatalf("default MixedListenPort = %d, want %d", got, DefaultMixedListenPort)
+	}
+	if err := st.UpdateSettings(Settings{OverrideMixedPort: true, MixedListenPort: 70000}); err == nil {
+		t.Fatal("expected MixedListenPort out-of-range error")
+	}
+	if err := st.UpdateSettings(Settings{OverrideMixedPort: true, MixedListenPort: 0}); err == nil {
+		t.Fatal("expected MixedListenPort zero error when enabled")
+	}
+	if err := st.UpdateSettings(Settings{
+		PreprocessCmd:     "  jq '.'  ",
+		OverrideMixedPort: true,
+		MixedListenPort:   10808,
+		MixedAllowLAN:     true,
+	}); err != nil {
+		t.Fatalf("UpdateSettings valid preprocess + mixed: %v", err)
+	}
+
+	if _, err := st.UpsertSubscription(Subscription{
+		Name:           "BadPP",
+		URL:            "https://example.com/sub",
+		PreprocessMode: PreprocessModeCustom,
+		PreprocessCmd:  "   ",
+	}); err == nil {
+		t.Fatal("expected error for empty custom preprocess command")
+	}
+	sub, err := st.UpsertSubscription(Subscription{
+		Name:           "GoodSub",
+		URL:            "https://example.com/sub",
+		PreprocessMode: PreprocessModeCustom,
+		PreprocessCmd:  "  python3 patch.py  ",
+	})
+	if err != nil {
+		t.Fatalf("UpsertSubscription: %v", err)
+	}
+	settings := st.Snapshot().Settings
+	if got := ResolvePreprocessCmd(sub, settings); got != "python3 patch.py" {
+		t.Fatalf("ResolvePreprocessCmd(custom) = %q", got)
+	}
+	subInherit := sub
+	subInherit.PreprocessMode = PreprocessModeInherit
+	if got := ResolvePreprocessCmd(subInherit, settings); got != "jq '.'" {
+		t.Fatalf("ResolvePreprocessCmd(inherit) = %q", got)
+	}
+	subDisabled := sub
+	subDisabled.PreprocessMode = PreprocessModeDisabled
+	if got := ResolvePreprocessCmd(subDisabled, settings); got != "" {
+		t.Fatalf("ResolvePreprocessCmd(disabled) = %q", got)
+	}
+
+	// Verify RawProfilePath and cleanup on delete.
+	rawPath := paths.RawProfilePath(sub.ID)
+	rtPath := paths.RuntimeConfigPath(sub.ID)
+	if filepath.Dir(rawPath) != paths.ProfilesDir() {
+		t.Fatalf("RawProfilePath dir = %q, want %q", filepath.Dir(rawPath), paths.ProfilesDir())
+	}
+	_ = os.WriteFile(rawPath, []byte("raw"), 0o600)
+	_ = os.WriteFile(rtPath, []byte("{}"), 0o600)
+	if err := st.DeleteSubscription(sub.ID); err != nil {
+		t.Fatalf("DeleteSubscription: %v", err)
+	}
+	if _, err := os.Stat(rawPath); !os.IsNotExist(err) {
+		t.Fatalf("expected raw profile removed, err=%v", err)
+	}
+	if _, err := os.Stat(rtPath); !os.IsNotExist(err) {
+		t.Fatalf("expected runtime config removed, err=%v", err)
+	}
+}

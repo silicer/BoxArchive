@@ -259,12 +259,14 @@ func subStatusStyle(s config.Subscription) (dot ui.Color, label string, text ui.
 
 func (v *AppView) openCreateSubModal() {
 	v.subModal = subModalState{
-		Open:         true,
-		AutoUpdate:   true,
-		IntervalText: "24",
-		ProxyMode:    config.ProxyModeInherit,
-		UpdateNow:    true,
+		Open:           true,
+		AutoUpdate:     true,
+		IntervalText:   "24",
+		ProxyMode:      config.ProxyModeInherit,
+		PreprocessMode: config.PreprocessModeInherit,
+		UpdateNow:      true,
 	}
+	v.clearSubPPTest()
 }
 
 func (v *AppView) openEditSubModal(s config.Subscription) {
@@ -272,18 +274,33 @@ func (v *AppView) openEditSubModal(s config.Subscription) {
 	if interval <= 0 {
 		interval = config.DefaultIntervalHours
 	}
-	v.subModal = subModalState{
-		Open:         true,
-		EditingID:    s.ID,
-		Name:         s.Name,
-		URL:          s.URL,
-		AutoUpdate:   s.AutoUpdate,
-		IntervalText: strconv.Itoa(interval),
-		UserAgent:    s.UserAgent,
-		ProxyMode:    s.ProxyMode,
-		ProxyURL:     s.ProxyURL,
-		UpdateNow:    false,
+	ppMode := s.PreprocessMode
+	if ppMode == "" {
+		ppMode = config.PreprocessModeInherit
 	}
+	v.subModal = subModalState{
+		Open:           true,
+		EditingID:      s.ID,
+		Name:           s.Name,
+		URL:            s.URL,
+		AutoUpdate:     s.AutoUpdate,
+		IntervalText:   strconv.Itoa(interval),
+		UserAgent:      s.UserAgent,
+		ProxyMode:      s.ProxyMode,
+		ProxyURL:       s.ProxyURL,
+		PreprocessMode: ppMode,
+		PreprocessCmd:  s.PreprocessCmd,
+		UpdateNow:      false,
+	}
+	v.clearSubPPTest()
+}
+
+func (v *AppView) clearSubPPTest() {
+	v.subPPTestMu.Lock()
+	v.subPPTestLoading = false
+	v.subPPTestOK = ""
+	v.subPPTestErr = ""
+	v.subPPTestMu.Unlock()
 }
 
 func (v *AppView) renderSubModal(c *ui.Context, reduceMotion bool) {
@@ -350,6 +367,85 @@ func (v *AppView) renderSubModal(c *ui.Context, reduceMotion bool) {
 			})
 		}
 
+		ppLabels := []string{"跟随全局预处理命令", "禁用预处理", "自定义预处理命令"}
+		selectedPPLabel := ppLabels[0]
+		switch v.subModal.PreprocessMode {
+		case config.PreprocessModeDisabled:
+			selectedPPLabel = ppLabels[1]
+		case config.PreprocessModeCustom:
+			selectedPPLabel = ppLabels[2]
+		}
+		ui.Field(c, "配置预处理 / 覆写", func() {
+			if ui.Select(c.Key("sub-preprocess-mode"), &selectedPPLabel, ppLabels).Label("配置预处理 / 覆写").Changed() {
+				switch selectedPPLabel {
+				case ppLabels[1]:
+					v.subModal.PreprocessMode = config.PreprocessModeDisabled
+				case ppLabels[2]:
+					v.subModal.PreprocessMode = config.PreprocessModeCustom
+				default:
+					v.subModal.PreprocessMode = config.PreprocessModeInherit
+				}
+				v.clearSubPPTest()
+			}
+		})
+
+		if v.subModal.PreprocessMode == config.PreprocessModeCustom {
+			ui.Field(c, "自定义预处理命令", func() {
+				if BAInput(c, "sub-preprocess-cmd", &v.subModal.PreprocessCmd, `例如 jq '.log.level = "info"'`, false).Changed() {
+					v.clearSubPPTest()
+				}
+			})
+			ui.Text(c, "工作目录：便携 data/ 目录（stdin → stdout）").FontSize(11.5).TextColor(ColorSecondaryText)
+
+			v.subPPTestMu.Lock()
+			subPPLoading := v.subPPTestLoading
+			subPPOK := v.subPPTestOK
+			subPPErr := v.subPPTestErr
+			v.subPPTestMu.Unlock()
+
+			ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(10).Children(func() {
+				lbl := "测试预处理"
+				if subPPLoading {
+					lbl = "测试中..."
+				}
+				if BAButton(c, ButtonOpts{
+					Key:          "sub-test-preprocess",
+					Label:        lbl,
+					Variant:      BtnSecondary,
+					Shape:        ShapeFlat,
+					Compact:      true,
+					Disabled:     subPPLoading || strings.TrimSpace(v.subModal.PreprocessCmd) == "",
+					ReduceMotion: reduceMotion,
+				}).Clicked() {
+					v.subPPTestMu.Lock()
+					v.subPPTestLoading = true
+					v.subPPTestOK = ""
+					v.subPPTestErr = ""
+					v.subPPTestMu.Unlock()
+					cmdLine := v.subModal.PreprocessCmd
+					subID := v.subModal.EditingID
+					svc := c.Services()
+					go func() {
+						msg, err := v.ctrl.TestPreprocessCommand(subID, cmdLine)
+						v.subPPTestMu.Lock()
+						v.subPPTestLoading = false
+						if err != nil {
+							v.subPPTestErr = err.Error()
+						} else {
+							v.subPPTestOK = msg
+						}
+						v.subPPTestMu.Unlock()
+						svc.Invalidate()
+					}()
+				}
+				if subPPOK != "" {
+					ui.Text(c, subPPOK).Grow(1).FontSize(12).TextColor(ColorOK).LetterSpacing(0)
+				} else if subPPErr != "" {
+					ui.Text(c, subPPErr).Grow(1).FontSize(12).TextColor(ColorError).LetterSpacing(0)
+				}
+			})
+		}
+
 		ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(12).Children(func() {
 			ui.Text(c, "保存后立即拉取并校验配置").Grow(1).FontSize(13).Bold().TextColor(ColorNavy)
 			ui.Switch(c.Key("sub-update-now"), &v.subModal.UpdateNow).Label("保存后立即拉取并校验配置")
@@ -397,14 +493,16 @@ func (v *AppView) submitSubModal() {
 	}
 
 	subCfg := config.Subscription{
-		ID:            v.subModal.EditingID,
-		Name:          v.subModal.Name,
-		URL:           v.subModal.URL,
-		UserAgent:     v.subModal.UserAgent,
-		AutoUpdate:    v.subModal.AutoUpdate,
-		IntervalHours: interval,
-		ProxyMode:     v.subModal.ProxyMode,
-		ProxyURL:      v.subModal.ProxyURL,
+		ID:             v.subModal.EditingID,
+		Name:           v.subModal.Name,
+		URL:            v.subModal.URL,
+		UserAgent:      v.subModal.UserAgent,
+		AutoUpdate:     v.subModal.AutoUpdate,
+		IntervalHours:  interval,
+		ProxyMode:      v.subModal.ProxyMode,
+		ProxyURL:       v.subModal.ProxyURL,
+		PreprocessMode: v.subModal.PreprocessMode,
+		PreprocessCmd:  v.subModal.PreprocessCmd,
 	}
 	if _, err := v.ctrl.SaveSubscription(subCfg, v.subModal.UpdateNow); err != nil {
 		v.subModal.Err = err.Error()
