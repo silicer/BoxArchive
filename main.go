@@ -19,7 +19,7 @@ import (
 	uiview "boxarchive/internal/ui"
 )
 
-var appVersion = "0.2.0"
+var appVersion = "0.3.0"
 
 func initMemoryTuning() {
 	if os.Getenv("GOGC") == "" {

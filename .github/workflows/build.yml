@@ -71,7 +71,7 @@ jobs:
 
       - name: Generate Windows resource object
         if: matrix.goos == 'windows'
-        run: go run ./cmd/genassets -syso-only -arch "${{ matrix.goarch }}" -version "0.2.0-ci"
+        run: go run ./cmd/genassets -syso-only -arch "${{ matrix.goarch }}" -version "0.3.0-ci"
 
       - name: Fetch emoji font
         if: matrix.goos != 'darwin'
